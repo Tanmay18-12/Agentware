@@ -1,7 +1,7 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Specified Phases 1–6 are implemented and tested locally; Phases 1–5
-> are committed separately, and Phase 6 verification is complete before its separate commit.
+> Audit date: **2026-11-28**. Specified Phases 1–7 are implemented and tested locally; Phases 1–6
+> are committed separately, and Phase 7 verification is complete before its separate commit.
 > Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
@@ -39,7 +39,7 @@ CI lives in
 | Persisted sender nudges, meeting reminders, wrap-up, daily digest | COMPLETE | `job_scheduler.py`, `event_bus.py`, `policy_gateway.py` | mock scheduler tests cover claiming, cancellation, reminder, wrap-up, owner-only digest; live delivery unverified |
 | Multi-turn thread lifecycle | COMPLETE | `orchestrator.py`, `event_bus.py` | proposal confirmation, sender-bound continuation, one nudge/close, and status migration covered by `tests/test_thread_lifecycle.py` and scheduler tests |
 | MeetingPilot-owned event rescheduling | COMPLETE | `orchestrator.py`, `policy_gateway.py` | in-place move with ownership check, fresh conflict check, read-back and rollback; foreign events are never changed |
-| Kill switch | COMPLETE | `kill_switch.py` | 4 tests incl. latency <1 s |
+| Kill switch | COMPLETE | `kill_switch.py`, `policy_gateway.py`, `orchestrator.py`, `server.py` | Sentinel/API/CLI halt, task and provider-I/O cancellation, hold/draft cleanup, report and SSE; focused regressions |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
 | Dashboard (SSE, feed, triage/jobs, simulate incoming mail, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/state` exposes triage counts and sanitized job summaries; simulation label updated; browser visual check not performed |
 | Mock mail/calendar adapters | COMPLETE | `adapters/mock_*.py` | demo + tests |
@@ -145,8 +145,9 @@ concurrent clients this can block the event loop. Local-only today.
 3. *(Done 2026-11-28: structured JSON application logs include run/step IDs and outcome metadata; raw mail/provider payloads are not logged. The JSONL audit remains authoritative.)*
 4. **No migrations** — `StateStore._migrate` only does `CREATE TABLE IF NOT EXISTS`; schema changes
    require deleting `sandbox/meetingpilot.db`.
-5. **In-process-only kill switch** — the `.kill` file covers cross-process triggering, but there is no
-   supervisor/worker split yet.
+5. **Provider cancellation is best-effort** — `.kill`/`KILL` sentinels reach active processes and
+   adapters close registered I/O, but a provider may already have committed a remote effect before
+   its connection is closed. Such completions are reported; they cannot be undone generically.
 6. **Single-run concurrency semantics** — the orchestrator serialises stages per run; the store/bus
    are not designed for many concurrent runs in one process.
 7. **Test coverage gaps** (see §5) — real IMAP/LLM, browser-level dashboard, `RRULE` edge rules.
@@ -154,7 +155,7 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **180 tests, all passing** (specified Phase 6 full run). Coverage spans the
+Current: **189 tests, all passing** (specified Phase 7 full run). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
 real-adapter protocol stubs, deferred decisions, owner policy, dashboard API, prefiltering,
 concurrency, the 32-case Trap Pack, CalDAV recurrence, adapter regressions, IMAP cursor
@@ -166,7 +167,7 @@ Missing coverage, in priority order:
 - Dashboard browser-level interaction and SSE disconnect behaviour; `/api/inject` error paths.
 - Real IMAP server (Dovecot/GreenMail) integration.
 - Real LLM provider request/response.
-- Kill switch during a *provider* call with real adapters.
+- Kill switch abort behavior against real provider servers (mock callbacks and protocol stubs only).
 - Post-commit `COMPENSATED` path.
 - Concurrency: two runs in parallel sharing the store.
 
@@ -405,4 +406,37 @@ contacted.
 **Not verified:** rescheduling against a real CalDAV server, live-provider rollback behavior, or
 owner intervention UX for an event whose rollback cannot be verified.
 
-**Next:** proceed to specified Phase 7 — robust kill — with a separate tested commit.
+## 19. Specified Phase 7 update — robust kill
+
+**Change:** `.kill` and `KILL` sentinels are monitored independently of the event loop; dashboard,
+CLI, and sentinel triggers halt active runs and scheduled jobs. Reader, SMTP, Mailpit, and CalDAV
+adapters register active-I/O abort callbacks. The gateway logs started/cancelled calls, refuses
+queued calls after halt, and protects irreversible send/confirm dispatch with an event-loop-specific
+commit barrier. Killed runs roll back only their tracked tentative holds through the gateway and
+discard only tracked drafts inside the configured drafts directory. Scheduled jobs finish with a
+cancelled state and a `HALTED` run record. The dashboard exposes the kill report and broadcasts one
+`KILLED` event per halt; watcher loops pause until acknowledged resume.
+
+**Decision:** an asynchronous dashboard kill waits only for the irreversible dispatch startup
+boundary, then cancels the active operation and closes registered I/O. If a provider has already
+committed an effect before a synchronous sentinel/CLI kill, the system reports that completion
+instead of claiming it was undone. Cleanup failures are visible in the report and logs; automatic
+cleanup cannot extend to foreign events or untracked drafts.
+
+**Near miss:** an initial implementation held the commit lock for the entire provider call, which
+prevented a dashboard kill from cancelling an in-flight scheduled send. A slow mock-send regression
+exposed the behavior. The barrier now covers dispatch startup only; cancellation can proceed after
+the operation begins. The same test also verifies the job is marked cancelled and no mock message
+is written. Details are in `FAILURES.md`.
+
+**Verified:** the full **189-test** suite passes, `make lint` passes, and the isolated offline demo
+completes all seven scenarios with each run chain and the index chain verified. Focused tests cover
+sentinel detection after resume, callback cancellation, cross-loop commit locks, interrupted
+scheduled jobs, tentative-hold rollback, draft removal, and dashboard/sentinel SSE broadcasts.
+All verification uses local mock transports; no external provider, credential, or recipient was
+used.
+
+**Not verified:** cancellation behavior against live provider servers, dashboard browser interaction,
+or reversal of an effect already committed by a remote provider before cancellation.
+
+**Next:** proceed to specified Phase 8 — dashboard overhaul — with a separate tested commit.

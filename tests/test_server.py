@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from fastapi.testclient import TestClient
 
 from helpers import base_prefs, make_world, materialize
@@ -146,3 +148,36 @@ def test_dashboard_inject_defers_and_sends_holding_reply_without_approval(tmp_pa
     assert state["outbox"]
     events = services.bus.store.events(injected.json()["run_id"])
     assert not any(event["type"].startswith("approval_") for event in events)
+
+
+def test_kill_sentinel_and_dashboard_kill_broadcast_once_and_resume(tmp_path):
+    services = _services_with(tmp_path)
+    queue = services.bus.subscribe()
+    try:
+        with TestClient(create_app(services)) as client:
+            (services.settings.root / "KILL").write_text("operator halt\n", encoding="utf-8")
+            deadline = time.monotonic() + 2
+            while queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            sentinel_events = []
+            while not queue.empty():
+                sentinel_events.append(queue.get_nowait())
+            assert [event["type"] for event in sentinel_events].count("KILLED") == 1
+            assert client.get("/api/state").json()["kill_switch"]["triggered"] is True
+
+            resumed = client.post("/api/resume")
+            assert resumed.status_code == 200
+            assert resumed.json()["triggered"] is False
+
+            killed = client.post("/api/kill")
+            assert killed.status_code == 200
+            assert killed.json()["triggered"] is True
+            deadline = time.monotonic() + 2
+            while queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            dashboard_events = []
+            while not queue.empty():
+                dashboard_events.append(queue.get_nowait())
+            assert [event["type"] for event in dashboard_events].count("KILLED") == 1
+    finally:
+        services.bus.unsubscribe(queue)

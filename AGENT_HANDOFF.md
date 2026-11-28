@@ -151,7 +151,7 @@ The project treats failure modes as first-class product behavior:
 | Accidental duplicate delivery/action | Deduplicate Message-IDs and use gateway idempotency keys so retries do not repeat effects. |
 | Unsafe send or booking | Enforce recipient/thread/output constraints for sends and owner/time/attendee/overlap constraints for bookings at the gateway. |
 | Suspicious or unsupported request | Defer with a safe holding reply only when policy allows, or quarantine; do not broaden capabilities to “make it work.” |
-| Kill during a run | Check the kill state around work and tool calls; cancel pending work, record `HALTED`, and require explicit acknowledged resume. |
+| Kill during a run | Observe `.kill`/`KILL`, API, or CLI halt; cancel active jobs/provider I/O, clean up only tracked tentative holds and local drafts, report cleanup/side-effect outcomes, and require explicit acknowledged resume. |
 | Post-booking mismatch | Read back and verify the booking; compensate by cancelling only the event created by the agent and record the result. |
 | Auditability | Emit decisions and tool outcomes; persist SQLite state and hash-chained JSONL traces; provide explain/replay/verify commands. |
 | Follow-up timing | Persist one 24-hour nudge, booked-meeting reminder, meeting-end action-item record, and 17:00 owner-time digest; gateway checks job/thread/recipient and owner-only digest boundaries. |

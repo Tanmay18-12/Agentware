@@ -15,7 +15,7 @@ from pydantic import BaseModel, ValidationError
 from .adapters.base import ProviderError, ProviderTimeout, RateLimitError, ServerError
 from .config import Prefs, Settings
 from .event_bus import EventBus, canonical, sha256_hex
-from .kill_switch import KillSwitch
+from .kill_switch import KilledError, KillSwitch
 from .pipeline.composer import OutputGuard
 from .schemas import (
     ActionRequest,
@@ -38,6 +38,12 @@ from .schemas import (
 )
 
 AGENT_TAG = "meetingpilot"
+IRREVERSIBLE_TOOLS = {
+    "mail.send_reply",
+    "mail.send_scheduled",
+    "mail.send_digest",
+    "calendar.confirm_event",
+}
 
 
 # --------------------------------------------------------------------------
@@ -167,13 +173,28 @@ class PolicyGateway:
         runtime: ToolRuntime,
         envelope: EmailEnvelope | None = None,
         fresh: bool = False,
+        cleanup: bool = False,
     ) -> GatewayResult:
         started = time.perf_counter()
+        cleanup_allowed = (
+            cleanup
+            and action.stage == "verify"
+            and action.tool == "calendar.cancel_own_hold"
+        )
 
         # P1 -- kill switch is checked before anything else.
-        if self.kill.is_triggered():
+        if self.kill.is_triggered() and not cleanup_allowed:
+            self.kill.record_never_ran(action.tool, "kill switch active")
             return self._finish(
                 action, "BLOCK", ["P1"], "kill switch active: all actions blocked", started
+            )
+        if cleanup and not cleanup_allowed:
+            return self._finish(
+                action,
+                "BLOCK",
+                ["P2"],
+                "kill cleanup may only cancel a MeetingPilot-owned tentative hold",
+                started,
             )
 
         # P2 -- registered tool + stage scope.
@@ -223,7 +244,7 @@ class PolicyGateway:
             )
 
         # P6 -- budgets.
-        budget_block = self._check_budgets(action)
+        budget_block = None if cleanup_allowed else self._check_budgets(action)
         if budget_block is not None:
             return self._finish(action, "LIMIT", ["P6"], budget_block[0], started)
 
@@ -255,12 +276,55 @@ class PolicyGateway:
         # Execute with bounded retries for transient provider failures.
         last_error: Exception | None = None
         for attempt in range(3):
-            if self.kill.is_triggered():
+            if self.kill.is_triggered() and not cleanup_allowed:
+                self.kill.record_never_ran(action.tool, "kill switch activated before dispatch")
                 return self._finish(
                     action, "BLOCK", ["P1"], "kill switch activated during retries", started
                 )
             try:
-                result = await self._dispatch(action.tool, args, runtime)
+                if action.tool in IRREVERSIBLE_TOOLS and not cleanup_allowed:
+                    async with self.kill.commit_lock:
+                        if self.kill.is_triggered():
+                            self.kill.record_never_ran(
+                                action.tool, "kill switch won the commit barrier"
+                            )
+                            return self._finish(
+                                action,
+                                "BLOCK",
+                                ["P1"],
+                                "kill switch activated before irreversible commit",
+                                started,
+                            )
+                        self.bus.emit(
+                            action.run_id,
+                            action.stage,
+                            "tool_started",
+                            {"action_id": action.id, "tool": action.tool, "attempt": attempt + 1},
+                        )
+                        dispatch_task = asyncio.create_task(
+                            self._dispatch(action.tool, args, runtime)
+                        )
+                        await asyncio.sleep(0)
+                    result = await dispatch_task
+                elif cleanup_allowed:
+                    self.bus.emit(
+                        action.run_id,
+                        action.stage,
+                        "tool_started",
+                        {"action_id": action.id, "tool": action.tool, "attempt": attempt + 1},
+                    )
+                    result = await self._dispatch(action.tool, args, runtime)
+                else:
+                    self.kill.check()
+                    self.bus.emit(
+                        action.run_id,
+                        action.stage,
+                        "tool_started",
+                        {"action_id": action.id, "tool": action.tool, "attempt": attempt + 1},
+                    )
+                    result = await self._dispatch(action.tool, args, runtime)
+                if action.tool in IRREVERSIBLE_TOOLS and self.kill.is_triggered():
+                    self.kill.record_side_effect_after_kill()
                 latency = (time.perf_counter() - started) * 1000
                 if not fresh:
                     self.store.put_idempotent(
@@ -302,6 +366,29 @@ class PolicyGateway:
                     executed=True,
                     result=result,
                     latency_ms=latency,
+                )
+            except asyncio.CancelledError:
+                self.bus.emit(
+                    action.run_id,
+                    action.stage,
+                    "tool_cancelled",
+                    {
+                        "action_id": action.id,
+                        "tool": action.tool,
+                        "reason": self.kill.reason or "run task cancelled",
+                    },
+                )
+                raise
+            except KilledError as error:
+                self.kill.record_never_ran(action.tool, str(error))
+                self.bus.emit(
+                    action.run_id,
+                    action.stage,
+                    "tool_cancelled",
+                    {"action_id": action.id, "tool": action.tool, "reason": str(error)},
+                )
+                return self._finish(
+                    action, "BLOCK", ["P1"], str(error), started
                 )
             except (RateLimitError, ServerError, ProviderTimeout) as error:
                 last_error = error

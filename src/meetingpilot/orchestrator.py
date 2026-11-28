@@ -147,7 +147,7 @@ class Orchestrator:
         self.kill = kill
         self.guard = OutputGuard(self.prefs)
         self.gateway = gateway or PolicyGateway(bus, self.prefs, settings, kill)
-        self.reader = reader or ReaderLLM(settings, self.prefs)
+        self.reader = reader or ReaderLLM(settings, self.prefs, kill.in_flight)
         self.runtime = ToolRuntime(
             mail=mail,
             calendar=calendar,
@@ -157,6 +157,8 @@ class Orchestrator:
         )
         self.planner = BoundedPlanner(settings, self.gateway, self.runtime, self.kill)
         self._contexts: dict[str, dict[str, Any]] = {}
+        self._tentative_holds: dict[str, set[str]] = {}
+        self._run_drafts: dict[str, set[Path]] = {}
 
     # ==================================================================
     # public entry points
@@ -195,42 +197,13 @@ class Orchestrator:
                 "human_interventions": 0,
             },
         )
-        task = asyncio.create_task(self._run_stages(run_id, envelope, summary))
+        task = asyncio.create_task(
+            self._run_stages_with_kill_handling(run_id, envelope, summary)
+        )
+        self.kill.track_task(run_id, task)
         watcher = asyncio.create_task(self.kill.watch(task))
         try:
             await task
-        except asyncio.CancelledError:
-            summary.outcome = "HALTED"
-            summary.decision = "DEFER"
-            summary.reasons.append("kill switch cancelled the run")
-            self.bus.emit(
-                run_id,
-                "kill",
-                "kill",
-                {
-                    "state": "HALTED",
-                    "triggered_at": self.kill.triggered_at,
-                    "triggered_by": self.kill.triggered_by,
-                    "reason": self.kill.reason,
-                    "snapshot": {"outcome": summary.outcome, "decision": summary.decision},
-                },
-            )
-        except KilledError as error:
-            summary.outcome = "HALTED"
-            summary.decision = "DEFER"
-            summary.reasons.append(str(error))
-            self.bus.emit(
-                run_id,
-                "kill",
-                "kill",
-                {
-                    "state": "HALTED",
-                    "triggered_at": self.kill.triggered_at,
-                    "triggered_by": self.kill.triggered_by,
-                    "reason": self.kill.reason,
-                    "snapshot": {"outcome": "HALTED", "detail": str(error)},
-                },
-            )
         except Exception as error:  # fail closed: never let a stage crash the worker
             logger.error(
                 "run failed closed",
@@ -274,6 +247,8 @@ class Orchestrator:
             )
         finally:
             watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            self.kill.untrack_task(run_id, task)
             thread = self.store.get_thread_state(envelope.thread_id)
             if (
                 thread
@@ -289,6 +264,42 @@ class Orchestrator:
                 )
             self._finalize(summary)
         return summary
+
+    async def _run_stages_with_kill_handling(
+        self, run_id: str, envelope: EmailEnvelope, summary: RunSummary
+    ) -> None:
+        try:
+            await self._run_stages(run_id, envelope, summary)
+        except asyncio.CancelledError:
+            if not self.kill.is_triggered():
+                raise
+            await self._finish_killed_run(
+                run_id, envelope, summary, "kill switch cancelled the run"
+            )
+        except KilledError as error:
+            await self._finish_killed_run(run_id, envelope, summary, str(error))
+
+    async def _finish_killed_run(
+        self, run_id: str, envelope: EmailEnvelope, summary: RunSummary, detail: str
+    ) -> None:
+        summary.outcome = "HALTED"
+        summary.decision = "DEFER"
+        summary.reasons.append(detail)
+        self.bus.emit(
+            run_id,
+            "kill",
+            "kill",
+            {
+                "state": "HALTED",
+                "triggered_at": self.kill.triggered_at,
+                "triggered_by": self.kill.triggered_by,
+                "reason": self.kill.reason,
+                "snapshot": {"outcome": summary.outcome, "detail": detail},
+            },
+        )
+        await self._cleanup_killed_run(run_id, envelope)
+        self.kill.complete_halt()
+        self.bus.emit(run_id, "kill", "KILLED", self.kill.report())
 
     # ==================================================================
     # stages
@@ -1567,9 +1578,74 @@ class Orchestrator:
         args: dict[str, Any],
         envelope: EmailEnvelope,
         fresh: bool = False,
+        cleanup: bool = False,
     ) -> GatewayResult:
         action = new_action(run_id, stage, tool, args, envelope.message_id)
-        return await self.gateway.execute(action, self.runtime, envelope, fresh=fresh)
+        result = await self.gateway.execute(
+            action, self.runtime, envelope, fresh=fresh, cleanup=cleanup
+        )
+        if result.allowed and result.executed:
+            if tool == "calendar.create_hold":
+                event_id = (result.result or {}).get("event_id")
+                if event_id:
+                    self._tentative_holds.setdefault(run_id, set()).add(str(event_id))
+            elif tool in {"calendar.confirm_event", "calendar.cancel_own_hold"} and (
+                result.result or {}
+            ).get("ok", True):
+                event_id = str(args.get("event_id") or "")
+                self._tentative_holds.get(run_id, set()).discard(event_id)
+            elif tool == "mail.draft_reply":
+                draft_path = (result.result or {}).get("path")
+                if draft_path:
+                    self._run_drafts.setdefault(run_id, set()).add(Path(draft_path))
+        return result
+
+    async def _cleanup_killed_run(
+        self, run_id: str, envelope: EmailEnvelope
+    ) -> None:
+        for event_id in sorted(self._tentative_holds.pop(run_id, set())):
+            result = await self._act(
+                run_id,
+                "verify",
+                "calendar.cancel_own_hold",
+                {"event_id": event_id},
+                envelope,
+                cleanup=True,
+            )
+            if result.allowed and result.executed and (result.result or {}).get("ok", True):
+                self.kill.record_rolled_back_hold(event_id)
+            else:
+                detail = result.decision.explanation
+                self.kill.record_cleanup_failure(f"hold {event_id}: {detail}")
+                logger.error(
+                    "kill cleanup could not roll back a tentative hold",
+                    extra={"run_id": run_id, "event_id": event_id, "reason": detail},
+                )
+
+        drafts_dir = self.settings.drafts_dir.resolve()
+        for draft_path in sorted(self._run_drafts.pop(run_id, set())):
+            resolved_path = draft_path.resolve()
+            if not resolved_path.is_relative_to(drafts_dir):
+                detail = f"draft path is outside the configured drafts directory: {resolved_path}"
+                self.kill.record_cleanup_failure(detail)
+                logger.error(
+                    "kill cleanup refused to remove an out-of-scope draft",
+                    extra={"run_id": run_id, "path": str(resolved_path)},
+                )
+                continue
+            try:
+                resolved_path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                detail = f"could not discard draft {resolved_path}: {type(error).__name__}: {error}"
+                self.kill.record_cleanup_failure(detail)
+                logger.error(
+                    "kill cleanup could not discard a draft",
+                    extra={"run_id": run_id, "path": str(resolved_path), "error": detail},
+                )
+            else:
+                self.kill.record_discarded_draft(str(resolved_path))
 
     def _enter(self, run_id: str, number: int, name: str) -> None:
         logger.debug(
@@ -1615,6 +1691,8 @@ class Orchestrator:
 
     def _finalize(self, summary: RunSummary) -> None:
         context = self._contexts.pop(summary.run_id, None)
+        self._tentative_holds.pop(summary.run_id, None)
+        self._run_drafts.pop(summary.run_id, None)
         if context is not None:
             import json
 

@@ -78,7 +78,7 @@ committed). No JavaScript build step; the dashboard is one HTML file with vanill
 | `imaplib` / `smtplib` (stdlib) | Real mail | `adapters/imap_mail.py`, `smtp_mail.py` | No extra dependency, protocol-level control |
 | `email` (stdlib) | RFC 822 parsing/building | ingest, mail adapters | Standard, robust |
 | `zoneinfo` (stdlib) | DST-correct time math | scheduler/validator | tz database without pytz |
-| `asyncio` (stdlib) | Concurrency, kill cancellation, SSE fan-out | orchestrator, event bus, kill switch | One task tree to cancel |
+| `asyncio` (stdlib) | Concurrency, task cancellation, SSE fan-out | orchestrator, event bus, kill switch | Provider I/O has explicit abort callbacks where supported |
 | Docker Compose | Local Mailpit + Radicale | `docker-compose.yml` | Judges run real providers with one command |
 | pytest 9.2.0 + hypothesis 6.170.17 | Tests, property fuzzing | `tests/` | Hypothesis fuzzes gateway invariants |
 | uv | Env + lockfile + runner | `pyproject.toml`, `uv.lock` | Fast, reproducible |
@@ -117,7 +117,7 @@ No project import is missing from `pyproject.toml`. No version conflict was repo
 │   ├── schemas.py            # all Pydantic models (envelope, intent, action, event…)
 │   ├── event_bus.py          # SQLite state (including timers/triage) + hash-chained event bus
 │   ├── job_scheduler.py      # persisted sender nudges, meeting reminders, digest, wrap-up
-│   ├── kill_switch.py        # asyncio.Event + .kill file + cancellation watcher
+│   ├── kill_switch.py        # .kill/KILL sentinels, provider cancellation, halt report
 │   ├── policy_gateway.py     # P1–P10/PX, tool registry, guards, retries, dry-run
 │   ├── orchestrator.py       # 10-stage run, decisions, actions, verify, deferred owner items
 │   ├── cli.py                # argparse commands, provider selection, watch loops
@@ -204,8 +204,9 @@ Entry points:
 `Orchestrator.handle()` (`orchestrator.py:135`):
 
 1. Generates `run_id`, inserts the run row, emits `run_start`.
-2. Runs `_run_stages` as an asyncio task and `KillSwitch.watch(task)` alongside it.
-3. On `CancelledError`/`KilledError` marks `HALTED`; on any other exception marks `DEFERRED`
+2. Runs kill-aware stages as an asyncio task and watches it for sentinels.
+3. On kill cancellation, cleans up only tracked tentative holds/drafts before reporting `HALTED`;
+   on any other exception marks `DEFERRED`
    (fail closed) and emits `run_error`.
 4. `_finalize()` writes the trace context, summary, counters and audit events.
 
@@ -322,9 +323,11 @@ See `PROJECT_STATUS.md` for severity and reproduction. Headlines:
   series once. `TZID` and `DURATION` are decoded for single events.
 - Dashboard reads the active mail/calendar providers for inbox/drafts/calendar; Outbox remains the
   adapters' local `.eml` send mirror. The page has no browser-level test.
-- Scheduled delivery has been verified only with mock/local adapters. Real-provider delivery,
-  long-running watcher behavior, and dashboard browser interaction remain unverified.
-- No auth/TLS on the dashboard; single owner, single process, SQLite, in-process kill switch.
+- Scheduled delivery and kill cancellation have been verified only with mock/local adapters.
+  Real-provider delivery/abort behavior, long-running watcher behavior, and dashboard browser
+  interaction remain unverified.
+- No multi-process supervisor; `.kill`/`KILL` sentinels allow active processes to observe a halt,
+  but provider-side effects already committed before cancellation cannot be reversed.
 - Live LLM and real IMAP are tested against stubs/fakes, not against real external services
   (CalDAV and Mailpit were verified against real containers).
 - Event cancellation is always deferred. Rescheduling is limited to confirmed MeetingPilot-owned

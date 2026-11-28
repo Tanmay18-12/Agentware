@@ -48,9 +48,16 @@ def build_services(settings: Settings | None = None) -> Services:
     settings = settings or Settings.from_env()
     settings.ensure_dirs()
     bus = EventBus(settings)
+    kill = KillSwitch(settings.kill_file)
     mail = build_mail(settings)
     calendar = build_calendar(settings)
-    kill = KillSwitch(settings.kill_file)
+    if hasattr(mail, "in_flight"):
+        mail.in_flight = kill.in_flight
+    sender = getattr(mail, "sender", None)
+    if sender is not None and hasattr(sender, "in_flight"):
+        sender.in_flight = kill.in_flight
+    if hasattr(calendar, "in_flight"):
+        calendar.in_flight = kill.in_flight
     orchestrator = Orchestrator(settings, bus, mail, calendar, kill)
     return Services(settings, bus, mail, calendar, kill, orchestrator)
 
@@ -187,9 +194,21 @@ def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
     processed.mkdir(parents=True, exist_ok=True)
     print(f"watching {settings.inbox_dir} (ctrl-c to stop)")
     try:
+        halted_notice = False
         while True:
+            if services.kill.is_triggered():
+                if not halted_notice:
+                    print("halted; waiting for acknowledged resume", file=sys.stderr)
+                    halted_notice = True
+                time.sleep(args.interval)
+                continue
+            halted_notice = False
             asyncio.run(scheduler.run_due_jobs())
+            if services.kill.is_triggered():
+                continue
             for path in sorted(settings.inbox_dir.glob("*")):
+                if services.kill.is_triggered():
+                    break
                 if not path.is_file() or path.suffix.lower() not in {".json", ".eml", ".txt"}:
                     continue
                 summary = asyncio.run(services.orchestrator.handle_path(path))
@@ -197,6 +216,8 @@ def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
                     f"{path.name:<32} → {summary.outcome:<18} decision={summary.decision} "
                     f"run={summary.run_id}"
                 )
+                if summary.outcome == "HALTED":
+                    break
                 shutil.move(str(path), str(processed / path.name))
             time.sleep(args.interval)
     except KeyboardInterrupt:
@@ -217,15 +238,42 @@ def _watch_provider(
     )
     print(f"polling {settings.mail_provider} every {args.interval}s (ctrl-c to stop)")
     try:
+        halted_notice = False
         while True:
+            if services.kill.is_triggered():
+                if not halted_notice:
+                    print("halted; waiting for acknowledged resume", file=sys.stderr)
+                    halted_notice = True
+                time.sleep(args.interval)
+                continue
+            halted_notice = False
             asyncio.run(scheduler.run_due_jobs())
+            if services.kill.is_triggered():
+                continue
             cursor = services.bus.store.get_watch_cursor(cursor_name) if callable(list_after) else None
             items = (
-                asyncio.run(list_after(cursor, limit=50))
+                asyncio.run(
+                    _run_kill_guarded(
+                        services.kill,
+                        "mail_list_new",
+                        list_after(cursor, limit=50),
+                    )
+                )
                 if callable(list_after)
-                else asyncio.run(services.mail.list_new(limit=10))  # type: ignore[attr-defined]
+                else asyncio.run(
+                    _run_kill_guarded(
+                        services.kill,
+                        "mail_list_new",
+                        services.mail.list_new(limit=10),  # type: ignore[attr-defined]
+                    )
+                )
             )
+            if items is None:
+                continue
             for item in items:
+                if services.kill.is_triggered():
+                    break
+
                 def advance_cursor() -> None:
                     if callable(list_after):
                         services.bus.store.set_watch_cursor(
@@ -233,8 +281,16 @@ def _watch_provider(
                             {"uidvalidity": item["uidvalidity"], "uid": int(item["id"])},
                         )
 
-                record = asyncio.run(services.mail.read(item["id"]))  # type: ignore[attr-defined]
+                record = asyncio.run(
+                    _run_kill_guarded(
+                        services.kill,
+                        "mail_read",
+                        services.mail.read(item["id"]),  # type: ignore[attr-defined]
+                    )
+                )
                 if not record:
+                    if services.kill.is_triggered():
+                        break
                     advance_cursor()
                     continue
                 try:
@@ -247,6 +303,8 @@ def _watch_provider(
                     advance_cursor()
                     continue
                 summary = asyncio.run(services.orchestrator.handle(envelope))
+                if summary.outcome == "HALTED":
+                    break
                 advance_cursor()
                 logger.info(
                     "provider message handled",
@@ -262,10 +320,28 @@ def _watch_provider(
                     f"{item['id']:<16} → {summary.outcome:<18} decision={summary.decision} "
                     f"run={summary.run_id}"
                 )
-            time.sleep(args.interval)
+            if not services.kill.is_triggered():
+                time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\nstopped")
     return 0
+
+
+async def _run_kill_guarded(kill: KillSwitch, name: str, operation: Any) -> Any:
+    task = asyncio.create_task(operation)
+    task_name = f"watch:{name}"
+    kill.track_task(task_name, task)
+    watcher = asyncio.create_task(kill.watch(task))
+    try:
+        return await task
+    except asyncio.CancelledError:
+        if kill.is_triggered():
+            return None
+        raise
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        kill.untrack_task(task_name, task)
 
 
 def cmd_kill(args: argparse.Namespace, settings: Settings) -> int:

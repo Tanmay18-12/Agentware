@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -141,11 +142,25 @@ async def _calendar(services: Services) -> list[dict[str, Any]]:
 
 def create_app(services: Services | None = None, settings: Settings | None = None) -> FastAPI:
     services = services or build_services(settings)
+    last_kill_broadcast: list[str | None] = [None]
+
+    def broadcast_killed() -> None:
+        status = services.kill.status()
+        if not status["triggered"]:
+            last_kill_broadcast[0] = None
+            return
+        triggered_at = status["triggered_at"]
+        if triggered_at == last_kill_broadcast[0]:
+            return
+        run_id = f"kill_{uuid.uuid4().hex[:12]}"
+        services.bus.emit(run_id, "kill", "KILLED", status["kill_report"] or {})
+        last_kill_broadcast[0] = triggered_at
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         scheduler = JobScheduler(services)
         stop = asyncio.Event()
+        wake_scheduler = asyncio.Event()
 
         async def run_scheduler() -> None:
             while not stop.is_set():
@@ -155,20 +170,40 @@ def create_app(services: Services | None = None, settings: Settings | None = Non
                     except Exception:
                         logger.exception("scheduler iteration failed")
                 try:
-                    await asyncio.wait_for(stop.wait(), timeout=30)
+                    await asyncio.wait_for(wake_scheduler.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    continue
+                wake_scheduler.clear()
+
+        async def monitor_kill() -> None:
+            was_triggered = False
+            while not stop.is_set():
+                triggered = services.kill.is_triggered()
+                if triggered:
+                    if not was_triggered:
+                        await services.kill.trigger_async(
+                            by=services.kill.triggered_by or "file",
+                            reason=services.kill.reason or "kill sentinel detected",
+                        )
+                    broadcast_killed()
+                elif was_triggered:
+                    wake_scheduler.set()
+                    broadcast_killed()
+                was_triggered = triggered
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.05)
                 except asyncio.TimeoutError:
                     continue
 
         task = asyncio.create_task(run_scheduler())
+        monitor_task = asyncio.create_task(monitor_kill())
         try:
             yield
         finally:
             stop.set()
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            monitor_task.cancel()
+            await asyncio.gather(task, monitor_task, return_exceptions=True)
 
     app = FastAPI(title="MeetingPilot", version="0.1.0", lifespan=lifespan)
     token = (services.settings.dashboard_token or "").strip()
@@ -240,7 +275,9 @@ def create_app(services: Services | None = None, settings: Settings | None = Non
 
     @app.post("/api/kill")
     async def kill() -> JSONResponse:
-        return JSONResponse(services.kill.trigger(by="dashboard", reason="KILL button"))
+        status = await services.kill.trigger_async(by="dashboard", reason="KILL button")
+        broadcast_killed()
+        return JSONResponse(status)
 
     @app.post("/api/resume")
     async def resume() -> JSONResponse:
@@ -248,6 +285,7 @@ def create_app(services: Services | None = None, settings: Settings | None = Non
             services.kill.reset(ack=True)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+        broadcast_killed()
         return JSONResponse(services.kill.status())
 
     @app.post("/api/inject")

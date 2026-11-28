@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from datetime import date, datetime, time, timedelta, timezone
@@ -57,11 +58,26 @@ class JobScheduler:
         jobs = self.store.list_due_jobs(now.isoformat(), limit=20)
         completed = 0
         for item in jobs:
+            if self.kill.is_triggered():
+                break
             job = self.store.claim_job(item["id"])
             if job is None:
                 continue
-            await self._run_job(job, now)
-            completed += 1
+            task = asyncio.create_task(self._run_job(job, now))
+            task_name = f"scheduled-job:{job['id']}"
+            self.kill.track_task(task_name, task)
+            watcher = asyncio.create_task(self.kill.watch(task))
+            try:
+                await task
+                completed += 1
+            except asyncio.CancelledError:
+                if not self.kill.is_triggered():
+                    raise
+                break
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+                self.kill.untrack_task(task_name, task)
         return completed
 
     async def _run_job(self, job: dict[str, Any], now: datetime) -> None:
@@ -87,6 +103,18 @@ class JobScheduler:
             else:
                 status = "failed"
                 error_text = f"unknown scheduled job kind: {job['kind']}"
+        except asyncio.CancelledError:
+            status = "cancelled"
+            error_text = self.kill.reason or "scheduled job cancelled"
+            self.store.finish_job(job["id"], status, error_text)
+            self.bus.emit(
+                run_id,
+                "scheduler",
+                "job_finished",
+                {"job_id": job["id"], "kind": job["kind"], "status": status, "error": error_text},
+            )
+            self._record_job_run(run_id, job, status, error_text)
+            raise
         except Exception as error:
             status = "failed"
             error_text = f"{type(error).__name__}: {error}"
@@ -101,10 +129,21 @@ class JobScheduler:
             "job_finished",
             {"job_id": job["id"], "kind": job["kind"], "status": status, "error": error_text},
         )
+        self._record_job_run(run_id, job, status, error_text)
+
+    def _record_job_run(
+        self, run_id: str, job: dict[str, Any], status: str, error_text: str | None
+    ) -> None:
         summary = {
             "run_id": run_id,
             "message_id": f"job:{job['id']}",
-            "outcome": "SCHEDULED" if status == "done" else "FAILED",
+            "outcome": (
+                "SCHEDULED"
+                if status == "done"
+                else "HALTED"
+                if status == "cancelled"
+                else "FAILED"
+            ),
             "decision": job["kind"],
             "human_interventions": 0,
             "minutes_saved": 0,

@@ -56,17 +56,23 @@ remain authoritative for quarantine and effects.
 
 ## 3. Kill switch (+1)
 
-**Mechanism.** `KillSwitch` (`src/meetingpilot/kill_switch.py`) is an `asyncio.Event` mirrored to a
-file (`.kill`) so it works across processes. Triggers: dashboard **KILL** button, `meetingpilot kill`,
-`touch .kill`, and the in-process watcher. All work runs in one asyncio task tree; a watcher cancels
-in-flight tasks when the switch trips (`kill_switch.py:85`). The gateway checks it first on every
-call (`policy_gateway.py:152`) and before every retry. `resume --ack` is required to clear the state
-(`kill_switch.py:56`) — there is no silent resume.
+**Mechanism.** `KillSwitch` (`src/meetingpilot/kill_switch.py`) observes both `.kill` and `KILL`
+sentinels from a separate OS thread. Triggers also include the dashboard **KILL** endpoint and
+`meetingpilot kill`; `resume --ack` is required to clear the sentinel and state. Runs and scheduled
+jobs are cancelled; adapters register abort callbacks for active Reader, SMTP, Mailpit and CalDAV
+I/O. The gateway checks halt state before dispatch/retries, records calls that never ran, and guards
+send/confirm dispatch through a commit barrier. Only current-run tentative holds may be rolled back
+through the gateway, and only drafts created and tracked by that run may be removed. Dashboard SSE
+publishes one `KILLED` event per halt; state includes halt time, cancellations, rollbacks, discarded
+drafts, cleanup failures, and provider side effects that completed after a synchronous kill.
 
-**Proof.** `test_kill_switch.py::test_kill_cancels_a_run_in_flight` runs a 3-second blocking send,
-fires the kill 0.5 s in, and asserts (a) the run ends `HALTED`, (b) kill latency < 1.0 s, (c) no
-`tool_call` event carries a timestamp after the kill, (d) no outbound mail was written.
-`::test_file_flag_and_acknowledged_resume` proves the file trigger and the ack requirement.
+**Proof.** `test_kill_switch.py::test_kill_cancels_a_run_in_flight` runs a 3-second mock send,
+fires the kill 0.5 s in, and asserts a `HALTED` result, sub-second cancellation, and no outbound
+message. Additional tests cover repeated sentinel detection after resume, asynchronous provider
+abort callbacks, event-loop-safe commit locks, cancellation of scheduled jobs, rollback of a
+tentative hold before the halt report is returned, and tracked-draft deletion. `test_server.py`
+checks sentinel and dashboard `KILLED` broadcasts. All tests use local mocks; real provider abort
+behavior is not claimed as verified.
 
 ## 4. Audit trail (+1)
 

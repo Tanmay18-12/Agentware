@@ -65,7 +65,11 @@ use the hash-chained JSONL event traces.
   decision or a safer downgrade. It is off by default; failures use the deterministic pipeline.
   Planner requests send candidate times and duration, not raw email text. The provider path is
   tested only with a local mock transport, not a real Anthropic account.
-- **Kill switch everywhere.** Checked before every LLM call, every tool call, and between retries.
+- **Kill switch everywhere.** Dashboard, CLI, `.kill`, and `KILL` sentinel triggers stop active
+  jobs, cancel in-flight provider I/O where supported, and block new gateway actions. Tentative
+  holds are rolled back, tracked local drafts are discarded, and the dashboard emits `KILLED`.
+  Irreversible send/confirm calls use a commit barrier; provider-side effects already committed
+  before cancellation cannot be undone and are counted in the kill report.
 - **Resumable IMAP polling.** `watch` checkpoints UID and UIDVALIDITY in the local state database,
   processes bounded pages, and advances only after each message has been handled or explicitly
   skipped as duplicate/malformed.
@@ -95,7 +99,7 @@ meetingpilot seed                     # seed sandbox calendar + sample emails + 
 meetingpilot demo                     # run the full demonstrate script end-to-end
 meetingpilot watch                    # poll sandbox/inbox/ forever
 meetingpilot inject FILE|--text "..."  # simulate one incoming email through the pipeline
-meetingpilot kill                     # trip the kill switch (also: dashboard button, touch .kill)
+meetingpilot kill                     # trip the kill switch (also: dashboard button, touch .kill or KILL)
 meetingpilot resume --ack             # clear HALTED state, requires explicit acknowledgement
 meetingpilot explain RUN_ID           # human-readable timeline
 meetingpilot replay RUN_ID            # re-run from recorded inputs, assert identical decisions
@@ -109,7 +113,7 @@ meetingpilot serve                    # dashboard + SSE
 |---|---|---|
 | Guardrails | tool registry + stage scoping, P1–P10 at one gateway | `src/meetingpilot/policy_gateway.py` |
 | Live monitoring | FastAPI + SSE, single-file dashboard, cost meter, queue | `src/meetingpilot/server.py`, `static/index.html` |
-| Kill switch | `asyncio.Event` + `.kill` file, TaskGroup cancellation, `resume --ack` | `src/meetingpilot/kill_switch.py` |
+| Kill switch | `.kill`/`KILL` sentinels, task and provider-I/O cancellation, hold/draft cleanup, `resume --ack` | `src/meetingpilot/kill_switch.py` |
 | Audit trail | append-only JSONL, `prev_hash` chain, `explain`/`replay`/`verify-chain` | `src/meetingpilot/event_bus.py` |
 
 ## Tests

@@ -144,6 +144,25 @@
 - **Remaining risk:** a mismatched sender may still receive a safe holding response when the
   configured policy permits it; it cannot change the active thread or calendar event.
 
+### 2026-11-28 — Commit barrier initially blocked in-flight scheduled-send cancellation
+
+- **Observed:** the first Phase 7 mock regression held the irreversible-action lock through the
+  entire provider await. A kill request waited for a slow scheduled send to finish, after which the
+  scheduler incorrectly counted the job as completed.
+- **Impact:** dashboard-triggered halt could not cancel an active scheduled send, and the job result
+  did not reflect the requested halt.
+- **Root cause:** the commit barrier covered the operation's full duration instead of only the
+  boundary at which dispatch begins.
+- **Resolution:** hold the per-event-loop barrier while the dispatch task gets its first execution
+  turn, then release it so a halt can cancel the active operation and invoke provider abort
+  callbacks. The scheduler records a cancelled job and a `HALTED` run summary; a synchronous
+  provider-side commit that cannot be undone remains explicitly reported.
+- **Verification:** `tests/test_kill_switch.py::test_kill_marks_a_scheduled_job_cancelled_and_finishes_its_run`
+  uses a slow mock send and asserts no outbox message is written, the job is cancelled, and its run
+  is finalized as `HALTED`.
+- **Remaining risk:** a remote provider may have committed the send before cancellation closes its
+  connection; live-provider behavior remains unverified.
+
 Add later issues using this template:
 
 ```text

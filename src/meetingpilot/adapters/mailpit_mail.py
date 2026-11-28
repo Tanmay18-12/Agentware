@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from ..config import Settings
+from ..kill_switch import InFlight
 from .base import ProviderError, ProviderTimeout, RateLimitError, ServerError
 from .mock_mail import MockMail
 from .smtp_mail import SmtpSender
@@ -29,6 +30,7 @@ def _header_message_id(raw: str) -> str:
 class MailpitMail:
     def __init__(self, settings: Settings, *, smtp_factory: Any | None = None):
         self.settings = settings
+        self.in_flight: InFlight | None = None
         self.sender = SmtpSender(settings, smtp_factory)
         self._local = MockMail(settings)
         self._base = settings.mailpit_url.rstrip("/")
@@ -48,7 +50,16 @@ class MailpitMail:
             kwargs["auth"] = (self.settings.mailpit_user, self.settings.mailpit_password)
         try:
             async with httpx.AsyncClient(**kwargs) as client:
-                return await client.get(f"{self._base}{path}")
+                token = (
+                    self.in_flight.register("mailpit_request", client.aclose)
+                    if self.in_flight
+                    else None
+                )
+                try:
+                    return await client.get(f"{self._base}{path}")
+                finally:
+                    if token:
+                        self.in_flight.unregister(token)
         except httpx.TimeoutException as error:
             raise ProviderTimeout(f"mailpit request timed out: {path}") from error
         except httpx.HTTPError as error:

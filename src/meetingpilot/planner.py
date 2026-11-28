@@ -295,17 +295,21 @@ class BoundedPlanner:
         async with httpx.AsyncClient(
             timeout=self.settings.planner_timeout_s, transport=self.transport
         ) as client:
-            response = await client.post(
-                f"{self.settings.anthropic_base_url}/messages",
-                headers={
-                    "x-api-key": self.settings.anthropic_api_key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json",
-                },
-                json=body,
-            )
-            response.raise_for_status()
-            data = response.json()
+            token = self.kill.in_flight.register("planner_request", client.aclose)
+            try:
+                response = await client.post(
+                    f"{self.settings.anthropic_base_url}/messages",
+                    headers={
+                        "x-api-key": self.settings.anthropic_api_key,
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                    },
+                    json=body,
+                )
+                response.raise_for_status()
+                data = response.json()
+            finally:
+                self.kill.in_flight.unregister(token)
         if not isinstance(data, dict):
             raise ValueError("planner response must be an object")
         return data

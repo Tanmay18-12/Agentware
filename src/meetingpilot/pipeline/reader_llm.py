@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -19,6 +20,7 @@ import httpx
 from pydantic import ValidationError
 
 from ..config import Prefs, Settings
+from ..kill_switch import InFlight
 from ..schemas import EmailEnvelope, MeetingIntent, TimeWindow
 from .scheduler import parse_phrase, resolve_tz
 
@@ -87,9 +89,12 @@ class ReaderOutput:
 
 
 class ReaderLLM:
-    def __init__(self, settings: Settings, prefs: Prefs):
+    def __init__(
+        self, settings: Settings, prefs: Prefs, in_flight: InFlight | None = None
+    ):
         self.settings = settings
         self.prefs = prefs
+        self.in_flight = in_flight
 
     # -- public API ----------------------------------------------------
     async def read(self, envelope: EmailEnvelope) -> ReaderOutput:
@@ -154,7 +159,7 @@ class ReaderLLM:
             },
         ]
         tokens = 0
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with self._managed_client() as client:
             for repair_attempt in range(2):
                 for retry_attempt in range(LIVE_MAX_TRANSIENT_RETRIES + 1):
                     retry_error: Exception | None = None
@@ -202,6 +207,20 @@ class ReaderLLM:
                         }
                     )
         raise ReaderUnavailable("model unavailable")
+
+    @asynccontextmanager
+    async def _managed_client(self):
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            token = (
+                self.in_flight.register("reader_llm_stream", client.aclose)
+                if self.in_flight
+                else None
+            )
+            try:
+                yield client
+            finally:
+                if token:
+                    self.in_flight.unregister(token)
 
     @staticmethod
     async def _stream_completion(

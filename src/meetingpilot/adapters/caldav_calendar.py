@@ -27,6 +27,7 @@ import httpx
 
 from ..config import Settings
 from .base import ProviderError, ProviderTimeout, RateLimitError, ServerError
+from ..kill_switch import InFlight
 
 DAV = "{DAV:}"
 CALDAV = "{urn:ietf:params:xml:ns:caldav}"
@@ -466,6 +467,7 @@ def render_ics(
 class CalDavCalendar:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.in_flight: InFlight | None = None
         base = settings.caldav_url.rstrip("/") + "/"
         self._principal = base
         self._collection = base + quote(settings.caldav_calendar.strip("/")) + "/"
@@ -482,7 +484,16 @@ class CalDavCalendar:
         if self.settings.caldav_user:
             kwargs["auth"] = (self.settings.caldav_user, self.settings.caldav_password)
         async with httpx.AsyncClient(**kwargs) as client:
-            yield client
+            token = (
+                self.in_flight.register("caldav_request", client.aclose)
+                if self.in_flight
+                else None
+            )
+            try:
+                yield client
+            finally:
+                if token:
+                    self.in_flight.unregister(token)
 
     def _href(self, event_id: str) -> str:
         return f"{self._collection}{quote(event_id)}.ics"

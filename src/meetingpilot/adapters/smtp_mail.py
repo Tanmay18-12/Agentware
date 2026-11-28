@@ -17,6 +17,7 @@ from typing import Any
 
 from ..config import Settings
 from .base import ProviderError, ProviderTimeout, RateLimitError, ServerError
+from ..kill_switch import InFlight
 
 
 def build_message(
@@ -56,9 +57,9 @@ def build_message(
 class SmtpSender:
     def __init__(self, settings: Settings, smtp_factory: Any | None = None):
         self.settings = settings
-        self._factory = smtp_factory or (
-            smtplib.SMTP_SSL if settings.smtp_ssl else smtplib.SMTP
-        )
+        self._custom_factory = smtp_factory
+        self._factory = smtp_factory or (smtplib.SMTP_SSL if settings.smtp_ssl else smtplib.SMTP)
+        self.in_flight: InFlight | None = None
 
     async def send(
         self,
@@ -95,12 +96,23 @@ class SmtpSender:
         }
 
     def _send_sync(self, message: EmailMessage) -> None:
-        client = self._factory(
-            self.settings.smtp_host,
-            self.settings.smtp_port,
-            timeout=self.settings.smtp_timeout_s,
-        )
+        client = None
+        token = None
         try:
+            if self._custom_factory:
+                client = self._factory(
+                    self.settings.smtp_host,
+                    self.settings.smtp_port,
+                    timeout=self.settings.smtp_timeout_s,
+                )
+                cancel = getattr(client, "close", None) or getattr(client, "quit", None)
+            else:
+                client = self._factory(timeout=self.settings.smtp_timeout_s)
+                cancel = client.close
+            if self.in_flight and callable(cancel):
+                token = self.in_flight.register("smtp_send", cancel)
+            if not self._custom_factory:
+                client.connect(self.settings.smtp_host, self.settings.smtp_port)
             if self.settings.smtp_starttls:
                 client.starttls()
             if self.settings.smtp_user:
@@ -118,10 +130,13 @@ class SmtpSender:
         except (smtplib.SMTPException, OSError) as error:
             raise ServerError(f"smtp error: {error}") from error
         finally:
-            try:
-                client.quit()
-            except Exception:  # noqa: BLE001 - closing a broken session must not mask the send
-                pass
+            if token and self.in_flight:
+                self.in_flight.unregister(token)
+            if client is not None:
+                try:
+                    client.quit()
+                except Exception:  # noqa: BLE001 - closing a broken session must not mask the send
+                    pass
 
     def _mirror(self, message: EmailMessage) -> Path:
         folder = self.settings.outbox_dir

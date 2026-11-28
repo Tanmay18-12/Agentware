@@ -3,23 +3,50 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from helpers import make_world
+from meetingpilot.adapters.mock_calendar import MockCalendar
 from meetingpilot.adapters.mock_mail import MockMail
 from meetingpilot.kill_switch import KillSwitch
+from meetingpilot.job_scheduler import JobScheduler
 from meetingpilot.orchestrator import Orchestrator
 
 
 class SlowMail(MockMail):
     """Send blocks long enough for the kill switch to interrupt it."""
 
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.started = asyncio.Event()
+
     async def send_reply(self, *args, **kwargs):  # type: ignore[override]
+        self.started.set()
         await asyncio.sleep(3.0)
         return await super().send_reply(*args, **kwargs)
+
+
+class SlowFreebusyCalendar(MockCalendar):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.hold_created = False
+        self.recheck_started = asyncio.Event()
+
+    async def freebusy(self, start_utc, end_utc):
+        if self.hold_created:
+            self.recheck_started.set()
+            await asyncio.Future()
+        return await super().freebusy(start_utc, end_utc)
+
+    async def create_hold(self, *args, **kwargs):
+        result = await super().create_hold(*args, **kwargs)
+        self.hold_created = True
+        return result
 
 
 def test_kill_cancels_a_run_in_flight(tmp_path):
@@ -62,6 +89,7 @@ def test_kill_cancels_a_run_in_flight(tmp_path):
     assert summary.decision in {"DEFER", "HALTED", "FILE"}
     assert not list(world.settings.outbox_dir.glob("*.eml")), "cancelled send still wrote mail"
     assert world.kill.is_triggered()
+    assert world.kill.report()["side_effects_after_kill"] == 0
 
 
 def test_kill_latency_reported_in_the_trace(tmp_path):
@@ -84,6 +112,210 @@ def test_file_flag_and_acknowledged_resume(tmp_path):
     status = kill.reset(ack=True)
     assert status["triggered"] is False
     assert not path.exists()
+
+
+def test_sentinel_watcher_survives_acknowledged_resume(tmp_path):
+    path = tmp_path / ".kill"
+    kill = KillSwitch(path)
+    path.write_text("first halt\n", encoding="utf-8")
+    deadline = time.monotonic() + 1
+    while kill.triggered_at is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert kill.triggered_by == "file"
+
+    kill.reset(ack=True)
+    (tmp_path / "KILL").write_text("second halt\n", encoding="utf-8")
+    deadline = time.monotonic() + 1
+    while kill.triggered_at is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert kill.triggered_by == "file"
+    assert kill.triggered_by == "file"
+
+
+def test_sentinel_present_at_initialization_keeps_halt_metadata(tmp_path):
+    path = tmp_path / ".kill"
+    path.write_text("preexisting halt\n", encoding="utf-8")
+    kill = KillSwitch(path)
+    deadline = time.monotonic() + 1
+    while kill.triggered_at is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert kill.triggered_by == "file"
+    assert kill.triggered_at is not None
+    assert kill.reason == ".kill sentinel present"
+
+
+def test_kill_cancels_and_reports_registered_io(tmp_path):
+    kill = KillSwitch(tmp_path / ".kill")
+    cancelled = asyncio.Event()
+    kill.in_flight.register("test_provider_request", cancelled.set)
+
+    status = asyncio.run(kill.trigger_async(by="test", reason="cancel provider I/O"))
+
+    assert cancelled.is_set()
+    assert status["kill_report"]["cancelled_in_flight_ops"] == [
+        {"name": "test_provider_request", "status": "cancelled"}
+    ]
+    assert status["kill_report"]["time_to_halt_ms"] is not None
+
+
+def test_commit_lock_is_safe_across_event_loops(tmp_path):
+    kill = KillSwitch(tmp_path / ".kill")
+
+    async def acquire_commit_lock():
+        async with kill.commit_lock:
+            await asyncio.sleep(0)
+
+    asyncio.run(acquire_commit_lock())
+    asyncio.run(acquire_commit_lock())
+
+
+def test_async_kill_waits_for_irreversible_commit(tmp_path):
+    kill = KillSwitch(tmp_path / ".kill")
+
+    async def scenario():
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def commit():
+            async with kill.commit_lock:
+                entered.set()
+                await finish.wait()
+
+        commit_task = asyncio.create_task(commit())
+        await entered.wait()
+        kill_task = asyncio.create_task(kill.trigger_async(by="test"))
+        await asyncio.sleep(0)
+        assert not kill.is_triggered()
+        finish.set()
+        await commit_task
+        return await kill_task
+
+    status = asyncio.run(scenario())
+    assert status["triggered"] is True
+    assert status["triggered_at"] is not None
+
+
+def test_kill_marks_a_scheduled_job_cancelled_and_finishes_its_run(tmp_path):
+    world = make_world(tmp_path / "scheduled-kill")
+    slow_mail = SlowMail(world.settings)
+    world.mail = slow_mail
+    world.orchestrator.mail = slow_mail
+    world.orchestrator.runtime.mail = slow_mail
+    world.bus.store.set_thread_state(
+        "thread-scheduled-kill",
+        "run_seed",
+        "awaiting_sender",
+        {
+            "sender": "dana@company.com",
+            "message_id": "<scheduled-kill@company.com>",
+            "subject": "Re: Find a time",
+        },
+    )
+    job_id = "sender-nudge:scheduled-kill"
+    world.bus.store.schedule_job(
+        job_id,
+        "sender_nudge",
+        (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+        {
+            "thread_id": "thread-scheduled-kill",
+            "to": "dana@company.com",
+            "message_id": "<scheduled-kill@company.com>",
+            "subject": "Find a time",
+        },
+    )
+    scheduler = JobScheduler(world)
+
+    async def scenario():
+        task = asyncio.create_task(
+            scheduler.run_due_jobs(schedule_digest=False)
+        )
+        await asyncio.wait_for(slow_mail.started.wait(), timeout=1)
+        status = await world.kill.trigger_async(by="test", reason="stop scheduled send")
+        return await task, status
+
+    completed, status = asyncio.run(scenario())
+
+    run_id = f"run_job_{hashlib.sha256(job_id.encode()).hexdigest()[:12]}"
+    assert completed == 0
+    assert world.bus.store.get_scheduled_job(job_id)["status"] == "cancelled"
+    assert world.bus.store.get_run(run_id)["outcome"] == "HALTED"
+    assert not list(world.settings.outbox_dir.glob("*.eml"))
+    assert status["triggered"] is True
+
+
+def test_kill_rolls_back_a_tentative_hold_before_reporting_halt(tmp_path):
+    world = make_world(tmp_path / "hold-kill")
+    calendar = SlowFreebusyCalendar(world.settings)
+    world.calendar = calendar
+    world.orchestrator.calendar = calendar
+    world.orchestrator.runtime.calendar = calendar
+    envelope = world.ingest(
+        {
+            "from": "dana@company.com",
+            "subject": "Kill after hold",
+            "body": "Can we meet {{D1}} at 10:00 IST for 30 minutes?",
+        }
+    )
+
+    async def scenario():
+        task = asyncio.create_task(world.orchestrator.handle(envelope))
+        await asyncio.wait_for(calendar.recheck_started.wait(), timeout=2)
+        status, _duplicate = await asyncio.gather(
+            world.kill.trigger_async(by="test", reason="rollback tentative hold"),
+            world.kill.trigger_async(by="test", reason="duplicate halt"),
+        )
+        summary = await task
+        rolled_back = status["kill_report"]["rolled_back_holds"]
+        event = await calendar.get_own_event(rolled_back[0]) if rolled_back else None
+        return summary, status, event
+
+    summary, status, event = asyncio.run(scenario())
+
+    assert summary.outcome == "HALTED"
+    rolled_back = status["kill_report"]["rolled_back_holds"]
+    assert len(rolled_back) == 1, (summary, status)
+    assert event is not None
+    assert event["status"] == "cancelled"
+    assert status["kill_report"]["rolled_back_holds"] == [event["id"]]
+    assert not status["kill_report"]["cleanup_failures"]
+
+
+def test_kill_discards_only_tracked_local_drafts(tmp_path):
+    world = make_world(tmp_path / "draft-kill")
+    envelope = world.ingest(
+        {
+            "from": "dana@company.com",
+            "subject": "Draft cleanup",
+            "body": "Can we meet {{D1}} at 10:00 IST for 30 minutes?",
+        }
+    )
+    run_id = "run_kill_draft_test"
+    world.bus.store.start_run(run_id, envelope.message_id, datetime.now(timezone.utc).isoformat())
+
+    async def create_draft():
+        return await world.orchestrator._act(
+            run_id,
+            "act",
+            "mail.draft_reply",
+            {
+                "thread_id": envelope.thread_id,
+                "to": envelope.from_addr,
+                "subject": "Re: Draft cleanup",
+                "body": "A local draft",
+            },
+            envelope,
+        )
+
+    result = asyncio.run(create_draft())
+    draft_path = result.result["path"]
+    assert Path(draft_path).is_file()
+    world.kill.trigger(by="test", reason="discard draft")
+
+    asyncio.run(world.orchestrator._cleanup_killed_run(run_id, envelope))
+
+    assert not Path(draft_path).exists()
+    assert world.kill.report()["discarded_drafts"] == [str(Path(draft_path).resolve())]
 
 
 def test_deferred_items_survive_a_kill_and_resume(tmp_path):

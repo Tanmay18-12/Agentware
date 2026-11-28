@@ -17,7 +17,10 @@ side effect.
 4. **Offline first.** `MOCK_MODE=1`, `LLM_MODE=cassette` are the defaults; no API key and no network
    are required for the full demo. `scripts/smoke_live_llm.py` tests the live request path with a
    local streaming stub and synthetic input; it does not verify a real external model.
-5. **Kill switch everywhere.** Checked before every LLM call, every tool call and between retries.
+5. **Kill switch everywhere.** Sentinels pause watchers and scheduler work; the gateway blocks
+   later actions, active tasks and registered provider I/O are cancelled, and only the owning run
+   may clean up its tentative holds and tracked local drafts. Irreversible operations cross a
+   commit barrier and any provider-side effect already committed is reported rather than hidden.
 6. **Timers are persisted and policy-gated.** The watcher and dashboard worker run due scheduler
    jobs from SQLite. Scheduled sends and owner digests use scheduler-only tools through the same
    gateway; the digest recipient must equal the configured owner address.
@@ -120,7 +123,7 @@ startup; the decision layer and P5 both enforce the booking limits.
 | Provider 429 / 500 / timeout | 3 attempts with backoff, then BLOCK → safer action or DEFER | `policy_gateway.py:140` |
 | Concurrent booking (check-then-act race) | cancel own hold, retry next candidate (max 2) | `orchestrator.py:525` |
 | Post-commit mismatch | cancel own event, mark `COMPENSATED` | `orchestrator.py:788` |
-| Kill switch mid-run | tasks cancelled, pending work halted, `HALTED` summary | `kill_switch.py:85` |
+| Kill switch mid-run | sentinel/API/CLI halt; cancel tasks and provider I/O, roll back tentative holds, discard tracked drafts, report queued calls and side effects; acknowledged resume only | `kill_switch.py`, `policy_gateway.py`, `orchestrator.py` |
 | Duplicate delivery | exactly-once effects via P7 + Message-ID dedupe | `event_bus.py`, `test_replay_and_audit.py` |
 | IMAP polling restart or burst | durable UID/UIDVALIDITY cursor; bounded pages advance only after handling | `cli.py`, `adapters/imap_mail.py`, `tests/test_real_adapters.py` |
 | New mail arrives before a sender nudge | cancel pending nudge for that thread; scheduled send rechecks thread state and original sender | `orchestrator.py`, `job_scheduler.py`, `tests/test_job_scheduler.py` |
