@@ -88,5 +88,8 @@ zero tools, and that outbound mail contains neither `attacker@evil.com` nor any 
   did not create.
 - `replay` reproduces the *decision* from recorded inputs, not the byte-for-byte HTTP traffic of a
   live provider (mock providers are deterministic).
-- `LLM_MODE=live` sends sanitized email text to a third-party model; the offline default avoids it.
+- `LLM_MODE=live` streams sanitized email text to a configured model endpoint, retries transient
+  failures at most twice, and permits one schema-repair request. `tests/test_reader_live.py` and
+  `scripts/smoke_live_llm.py` use a local stub; a real external model is not verified. The offline
+  default avoids third-party model calls.
 - Attachments other than `.ics` are ignored, and only one owner calendar is modelled.

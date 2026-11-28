@@ -29,7 +29,7 @@ No Node, Redis, Postgres, or API key is needed for the default demo.
 cd <project root>
 uv sync --extra dev          # creates .venv, installs runtime + pytest/hypothesis
 cp .env.example .env         # optional; defaults already work without .env
-uv run pytest                # 110 tests in ~18 s
+uv run python -m pytest      # full suite
 ```
 
 `make setup` is a thin wrapper around `uv sync --extra dev`. Do not use `pip install -e .` — the
@@ -71,6 +71,9 @@ make demo            # = python scripts/seed_demo.py + meetingpilot demo
 
 Expected output: 7 runs ending BOOKED, PROPOSED, BOOKED (option 2), QUARANTINED, ESCALATED,
 ESCALATED, SKIPPED; all run chains + index verify; 3 `.eml` replies in `sandbox/outbox`; 2 approvals.
+`make demo` reseeds and resets the mock runtime database; stop an already-running dashboard before
+running it against the default paths. For side-by-side runs, set `SANDBOX_DIR`, `DATABASE_PATH`, and
+`TRACES_DIR` to isolated paths.
 
 ### Dashboard — **verified previously; not re-run in this audit**
 
@@ -136,10 +139,11 @@ one repair retry, two failures → `ReaderUnavailable`, missing key → fail clo
 ## 5. Tests
 
 ```bash
-uv run pytest                                   # all 97
-uv run pytest tests/test_real_adapters.py -v    # adapters + gateway + fault injection
-uv run pytest -k trap_pack                      # 32 adversarial cases (trap pack)
-uv run pytest tests/test_scheduler_dst.py -v    # DST + interval math
+uv run python -m pytest                              # full suite
+uv run python -m pytest tests/test_real_adapters.py  # adapters + gateway + fault injection
+uv run python -m pytest -k trap_pack                 # adversarial Trap Pack
+uv run python -m pytest tests/test_scheduler_dst.py  # DST + interval math
+uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback HTTP
 ```
 
 | File | What it covers |
@@ -148,7 +152,7 @@ uv run pytest tests/test_scheduler_dst.py -v    # DST + interval math
 | `tests/test_scheduler_dst.py` | spring-forward/fall-back, ambiguous-time clarification, cross-timezone, buffers, protected blocks, race re-check, interval math |
 | `tests/test_kill_switch.py` | in-flight cancellation latency, trace evidence, file flag + ack resume, approvals survive kill |
 | `tests/test_replay_and_audit.py` | identical replay, tamper detection, explain, `human_interventions=0`, dedupe, index chain |
-| `tests/test_reader_live.py` | live LLM against a loopback HTTP server (5 tests) |
+| `tests/test_reader_live.py` | streamed live Reader over a loopback HTTP server; strict schema, one repair, bounded transient retries and fail-closed behavior |
 | `tests/test_real_adapters.py` | IMAP (fake transport), CalDAV + Mailpit (real loopback HTTP), iCalendar `TZID`/`DURATION`/folded lines, gateway/fault-injection, provider selection |
 | `tests/test_approvals.py` | approval queue: approve books + sends via the gateway, reject sends nothing, approvals survive kill/resume |
 | `tests/test_server.py` | `/api/state` reads mail/calendar providers (not sandbox files); reject endpoint only decides pending approvals; `DASHBOARD_TOKEN` gates `/api/*` + `/events`, non-loopback binds lock down |
@@ -159,6 +163,27 @@ uv run pytest tests/test_scheduler_dst.py -v    # DST + interval math
 
 Missing coverage (see `PROJECT_STATUS.md`): provider `watch` loop, real IMAP server, real OpenAI,
 CalDAV `BYSETPOS`/`BYMONTHDAY` rules, browser-level dashboard interaction.
+
+### Live-LLM local smoke test
+
+```bash
+uv run python scripts/smoke_live_llm.py
+```
+
+This starts a streaming HTTP stub bound only to `127.0.0.1`, substitutes a synthetic API token,
+processes a synthetic meeting request through the complete pipeline using mock mail/calendar
+adapters, and verifies the resulting run trace and index. Each invocation writes to a unique
+directory under `sandbox/live_llm_smoke/`. It validates HTTP streaming, live-mode schema parsing, orchestration, and
+trace recording without contacting an external model service. A real OpenAI-compatible provider
+has **not** been verified by this smoke test or by the loopback tests.
+
+The Reader retries transient transport errors, timeouts, HTTP 408/429, and HTTP 5xx responses up to
+two times after the initial attempt, with 250 ms and 500 ms backoff. Other HTTP errors fail
+immediately. Invalid JSON/schema output gets one separate repair request; failed repair closes with
+`ReaderUnavailable`.
+
+If `uv run pytest` cannot spawn the console script in a checkout with a relocated virtual
+environment, use `uv run python -m pytest`; it invokes pytest from the active project interpreter.
 
 ## 6. Manual test checklist
 

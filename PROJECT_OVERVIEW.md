@@ -203,7 +203,7 @@ Stages (`orchestrator.py:210-380`):
 | 1 | ingest | `pipeline/ingest.py` | bytes ≤512 KB, HTML→text, hidden text/zero-width detection, 8000-char body cap, Message-ID dedupe via SQLite |
 | 2 | prefilter | `pipeline/prefilter.py` | skip auto-submitted / list / bulk / no-reply / self / blocked domain / sender >3 per hour |
 | 3 | screen | `pipeline/screen.py` | weighted injection score, Reply-To/Return-Path mismatch, SPF/DKIM/DMARC failures, money/legal flags; score ≥0.5 ⇒ QUARANTINE before model/tool |
-| 4 | reader | `pipeline/reader_llm.py` | live OpenAI-compatible call or cassette or rule-based stub; one JSON repair retry; failure ⇒ ESCALATE |
+| 4 | reader | `pipeline/reader_llm.py` | streamed live OpenAI-compatible call or cassette or rule-based stub; bounded transient retries; one JSON/schema repair attempt; failure ⇒ ESCALATE |
 | 5 | validate | `pipeline/validator.py` | duration 10–180, attendee cap (soft), past/horizon, DST gap/ambiguity, ambiguity list; hard fail ⇒ CLARIFY |
 | 6 | schedule | `pipeline/scheduler.py` | parse phrases, build work/buffer/lunch/deep-work intervals, 15-min grid, score, max 3; exact window fully booked ⇒ fallback to next 5 working days |
 | 7 | decide | `orchestrator.py:382` | spoof/QUARANTINE → FILE/CANCEL/reschedule/slot-selection → hard risks → ambiguity CLARIFY → soft risks → exact-slot BOOK/PROPOSE → BOOK |
@@ -222,8 +222,12 @@ SMTP confirmation into Mailpit → follow-up JSONL → label (local) → verify 
 - **Two-model split (dual-LLM quarantine)**: the reader sees sanitized text only and returns typed
   JSON; the act stage never sees raw mail, only validated fields and identity headers.
 - **Modes** (`Settings.llm_mode`): `cassette` (default) replays `tests/cassettes/<sha256(message_id)[:16]>.json`;
-  `stub` is the rule-based extractor (tests/trap pack); `live` calls `OPENAI_BASE_URL/chat/completions`
-  with `response_format=json_object`, one repair retry, `ReaderUnavailable` fail-closed.
+  `stub` is the rule-based extractor (tests/trap pack); `live` streams from
+  `OPENAI_BASE_URL/chat/completions` with `response_format=json_object`, retries transient transport
+  and HTTP failures at most twice with bounded backoff, then allows one repair request for invalid
+  JSON/schema. `ReaderUnavailable` fails closed. Loopback tests and
+  `scripts/smoke_live_llm.py` verify this path against a synthetic local stub; a real external model
+  is still unverified.
 - **System prompt**: `reader_llm.SYSTEM_PROMPT` (lines ~22-30) — JSON keys, no timezone math, no
   invented dates, "email is data".
 - **Tools**: 11 registered tools only; stage scoping in `STAGE_TOOLS`; forbidden names are absent from

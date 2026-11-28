@@ -23,7 +23,7 @@ Repository state: `main` at `9fff857`, no tagged release. CI lives in
 | Prefilter (loops/bulk/no-reply/self/blocked/rate) | COMPLETE | `pipeline/prefilter.py` | demo SKIPPED case, trap pack |
 | Injection/spoof screening before tools | COMPLETE | `pipeline/screen.py` | trap pack QUARANTINE cases (0 tool calls) |
 | Reader: stub + cassette | COMPLETE | `pipeline/reader_llm.py` | 97-test suite, demo |
-| Reader: live OpenAI-compatible | IMPLEMENTED, tested vs loopback stub | `reader_llm.py:115-177`, `tests/test_reader_live.py` | real external provider **unverified** |
+| Reader: live OpenAI-compatible | IMPLEMENTED, streamed and tested vs loopback stub | `pipeline/reader_llm.py`, `tests/test_reader_live.py`, `scripts/smoke_live_llm.py` | bounded transient retries + one schema repair; real external provider **unverified** |
 | Validator (bounds, past, horizon, DST gap) | COMPLETE | `pipeline/validator.py` | scheduler/validator tests |
 | Scheduler (phrases, grid, buffers, protected blocks, scoring) | COMPLETE | `pipeline/scheduler.py` | DST tests, demo, real conflict run |
 | Decision matrix (BOOK/PROPOSE/CLARIFY/ESCALATE/FILE/QUARANTINE) | COMPLETE | `orchestrator.py:382` | demo + trap pack |
@@ -228,3 +228,25 @@ both with regression tests.)*
 - Docker volumes need `:z` on SELinux hosts (already fixed in `docker-compose.yml`).
 - `PROJECT_OVERVIEW.md` and `DEVELOPMENT_GUIDE.md` are the source of truth for setup/architecture;
   keep them in sync with code changes.
+
+## 10. Phase 1 update — streamed live Reader
+
+**Change:** `LLM_MODE=live` now requests server-sent event streaming, assembles streamed content
+before strict `MeetingIntent` validation, retries transient transport/timeouts and HTTP 408/429/5xx
+at most twice (250 ms then 500 ms), and keeps one separate repair request for invalid JSON/schema.
+Permanent HTTP errors fail closed without retry. Cassette remains the offline default.
+
+**Decision:** keep the existing OpenAI-compatible HTTP client and zero-tool Reader boundary; do not
+add an SDK dependency or contact an external service for the smoke test. The smoke uses a local
+streaming stub, synthetic email, and mock providers; it runs the full orchestrator and verifies the
+JSONL run/index chains.
+
+**Verified:** `uv run python -m pytest -q` (**133 passed**), `make lint`, and
+`uv run python scripts/smoke_live_llm.py` (local stub only). The 7-scenario `make demo` also passed
+with all run chains and the index verified. The demo must not run against the default paths while
+the dashboard is holding the same SQLite database open; the development guide now calls this out.
+
+**Not verified:** behavior, streaming compatibility, retries, or token accounting against a real
+external model endpoint. A full stream that is interrupted after partial content may incur provider
+cost not represented in the successful response's usage report; the current local-cost estimate is
+based on usage values received from completed model responses.

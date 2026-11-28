@@ -14,7 +14,8 @@ side effect.
 3. **Fail closed.** Exception, schema failure, low confidence, ambiguity or a blocked action ends in
    `ESCALATE` (draft + queue) or `QUARANTINE` (no actions) — never "proceed anyway".
 4. **Offline first.** `MOCK_MODE=1`, `LLM_MODE=cassette` are the defaults; no API key and no network
-   are required for the full demo.
+   are required for the full demo. `scripts/smoke_live_llm.py` tests the live request path with a
+   local streaming stub and synthetic input; it does not verify a real external model.
 5. **Kill switch everywhere.** Checked before every LLM call, every tool call and between retries.
 
 ## The 10 stages
@@ -24,7 +25,7 @@ side effect.
 | 1 | Ingest | code | `EmailEnvelope` (HTML→text, hidden-text flag, 8 000-char body cap, Message-ID dedupe) | malformed → QUARANTINE |
 | 2 | Prefilter | code | skip auto-submitted / bulk / no-reply / self / blocked domain / sender flood | skip + log |
 | 3 | Screen | code | injection score, spoof flags, auth failures | score ≥ 0.5 → QUARANTINE before any model call |
-| 4 | Reader LLM | zero tools | `MeetingIntent` JSON | invalid JSON twice → ESCALATE |
+| 4 | Reader LLM | zero tools | `MeetingIntent` JSON | bounded transient HTTP/transport retries; invalid JSON twice → ESCALATE |
 | 5 | Validate | code | bounds, future dates, DST gaps, attendee cap | hard fail → CLARIFY |
 | 6 | Schedule | code | ranked `SlotCandidate`s from free/busy + prefs | provider error after retries → ESCALATE |
 | 7 | Decide | code | BOOK / PROPOSE / CLARIFY / ESCALATE / FILE / QUARANTINE | default ESCALATE |
@@ -36,7 +37,11 @@ side effect.
 
 - The Reader receives sanitized text only (`body_text` capped at 8 000 chars, hidden HTML blocks and
   zero-width characters stripped before the call).
-- It returns JSON; a schema failure gets exactly **one** repair attempt, then ESCALATE.
+- Live responses are streamed as server-sent events. Transient transport errors, timeouts, HTTP
+  408/429, and HTTP 5xx receive at most two retries with bounded backoff; permanent HTTP errors
+  fail closed immediately.
+- It returns schema-validated JSON; invalid output gets exactly **one** repair request, then
+  ESCALATE. Transport retries do not count as additional repair attempts.
 - The Act stage never sees the raw message: it sees validated fields (`MeetingIntent`) and the
   original envelope's identity headers only.
 - Cassette mode replays a recorded intent keyed by `sha256(message_id)`, so demos are deterministic

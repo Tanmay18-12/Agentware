@@ -24,26 +24,45 @@ from meetingpilot.schemas import EmailEnvelope
 class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib naming
         length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length)
+        request_payload = json.loads(self.rfile.read(length))
         self.server.stub.requests.append(  # type: ignore[attr-defined]
             {
                 "path": self.path,
                 "authorization": self.headers.get("Authorization"),
-                "payload": json.loads(raw),
+                "payload": request_payload,
             }
         )
         reply = self.server.stub.responses.pop(0)  # type: ignore[attr-defined]
-        body = json.dumps(
-            {
-                "choices": [{"message": {"content": reply["content"]}}],
-                "usage": {"total_tokens": reply.get("tokens", 40)},
-            }
-        ).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        status = int(reply.get("status", 200))
+        if status != 200:
+            body = json.dumps({"error": {"message": "local stub failure"}}).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(body)
+        content = str(reply["content"])
+        for offset in range(0, len(content), 11):
+            event = {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": content[offset : offset + 11]},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+        usage = {"choices": [], "usage": {"total_tokens": reply.get("tokens", 40)}}
+        self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+        self.wfile.flush()
 
     def log_message(self, *args: object) -> None:
         pass
@@ -63,9 +82,14 @@ class StubModel:
     def port(self) -> int:
         return int(self.server.server_address[1])
 
-    def queue(self, intent: dict[str, object] | str, tokens: int = 40) -> None:
+    def queue(
+        self,
+        intent: dict[str, object] | str,
+        tokens: int = 40,
+        status: int = 200,
+    ) -> None:
         content = intent if isinstance(intent, str) else json.dumps(intent)
-        self.responses.append({"content": content, "tokens": tokens})
+        self.responses.append({"content": content, "tokens": tokens, "status": status})
 
     def start(self) -> None:
         self.thread.start()
@@ -144,6 +168,8 @@ def test_live_mode_parses_the_model_json(tmp_path, model):
     assert request["authorization"] == "Bearer test-key-not-a-secret"
     payload = request["payload"]
     assert payload["model"] == "stub-model"
+    assert payload["stream"] is True
+    assert payload["stream_options"] == {"include_usage": True}
     assert payload["response_format"] == {"type": "json_object"}
     assert "Roadmap sync" in payload["messages"][1]["content"]
     assert payload["messages"][0]["role"] == "system"
@@ -163,6 +189,44 @@ def test_live_mode_repairs_one_invalid_reply(tmp_path, model):
     retry_messages = model.requests[1]["payload"]["messages"]
     assert retry_messages[-2] == {"role": "assistant", "content": "not json at all"}
     assert "failed validation" in retry_messages[-1]["content"]
+
+
+def test_live_mode_retries_transient_status_before_streaming(tmp_path, model, monkeypatch):
+    monkeypatch.setattr(
+        "meetingpilot.pipeline.reader_llm.LIVE_RETRY_BACKOFF_SECONDS", (0, 0)
+    )
+    model.queue("temporary rate limit", status=429)
+    model.queue(_intent(), tokens=77)
+    reader = _reader(tmp_path)
+
+    output = asyncio.run(reader.read(_envelope()))
+
+    assert output.intent.title == "Roadmap sync"
+    assert output.tokens == 77
+    assert len(model.requests) == 2
+    assert all(request["payload"]["stream"] is True for request in model.requests)
+
+
+def test_live_mode_stops_after_bounded_transient_retries(tmp_path, model, monkeypatch):
+    monkeypatch.setattr(
+        "meetingpilot.pipeline.reader_llm.LIVE_RETRY_BACKOFF_SECONDS", (0, 0)
+    )
+    for _ in range(3):
+        model.queue("temporary server failure", status=503)
+    reader = _reader(tmp_path)
+
+    with pytest.raises(ReaderUnavailable, match="3 attempt\\(s\\): HTTP 503"):
+        asyncio.run(reader.read(_envelope()))
+    assert len(model.requests) == 3
+
+
+def test_live_mode_does_not_retry_permanent_http_error(tmp_path, model):
+    model.queue("bad request", status=400)
+    reader = _reader(tmp_path)
+
+    with pytest.raises(ReaderUnavailable, match="1 attempt\\(s\\): HTTP 400"):
+        asyncio.run(reader.read(_envelope()))
+    assert len(model.requests) == 1
 
 
 def test_live_mode_gives_up_after_two_invalid_replies(tmp_path, model):

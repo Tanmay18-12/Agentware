@@ -20,6 +20,13 @@ Real providers are opt-in and still login-free: `MAIL_PROVIDER=mailpit|imap` and
 
 Dashboard: `make serve` → <http://127.0.0.1:8000>
 
+To exercise the live-LLM request path without an API key or external service, run
+`uv run python scripts/smoke_live_llm.py`. It starts a local streaming stub, processes a synthetic
+email through the full pipeline, and writes a verified trace under
+`sandbox/live_llm_smoke/run_<id>/traces/`. Each invocation gets an isolated runtime directory.
+This verifies the live-mode integration against a loopback stub;
+it does **not** verify behavior against a real model provider.
+
 ## Architecture
 
 ```
@@ -45,6 +52,9 @@ every step ──► EVENT BUS ──┬─► hash-chained JSONL audit (traces/
 - **Fail closed.** Exception, low confidence, schema failure or a blocked action ⇒ `ESCALATE`
   (draft + queue) or `QUARANTINE`, never "proceed anyway".
 - **Kill switch everywhere.** Checked before every LLM call, every tool call, and between retries.
+- **Live Reader.** Live responses stream as server-sent events, transient HTTP/transport failures
+  receive bounded retries, and invalid structured output gets one repair attempt. Cassette remains
+  the default for offline judging.
 
 See [`AGENT.md`](AGENT.md) for the stage/tool tables and [`SAFETY.md`](SAFETY.md) for the
 rule → code → test mapping behind the four safety features.

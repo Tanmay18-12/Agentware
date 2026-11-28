@@ -6,6 +6,7 @@ The only component that sees raw email text. It cannot call a provider: it retur
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -14,6 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 from pydantic import ValidationError
 
 from ..config import Prefs, Settings
@@ -67,6 +69,10 @@ INJECTION_RE = re.compile(
 
 class ReaderUnavailable(RuntimeError):
     """Live mode requested without a usable model configuration."""
+
+
+LIVE_MAX_TRANSIENT_RETRIES = 2
+LIVE_RETRY_BACKOFF_SECONDS = (0.25, 0.5)
 
 
 @dataclass
@@ -137,8 +143,6 @@ class ReaderLLM:
         base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         model = os.environ.get("LLM_MODEL", "gpt-4o-mini")
 
-        import httpx
-
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
@@ -151,21 +155,32 @@ class ReaderLLM:
         ]
         tokens = 0
         async with httpx.AsyncClient(timeout=20.0) as client:
-            for attempt in range(2):
-                response = await client.post(
-                    f"{base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "model": model,
-                        "messages": messages,
-                        "temperature": 0,
-                        "response_format": {"type": "json_object"},
-                    },
-                )
-                response.raise_for_status()
-                body = response.json()
-                tokens += int(body.get("usage", {}).get("total_tokens", 0) or 0)
-                content = body["choices"][0]["message"]["content"]
+            for repair_attempt in range(2):
+                for retry_attempt in range(LIVE_MAX_TRANSIENT_RETRIES + 1):
+                    retry_error: Exception | None = None
+                    try:
+                        content, used_tokens = await self._stream_completion(
+                            client, base_url, model, messages, api_key
+                        )
+                        tokens += used_tokens
+                        break
+                    except httpx.HTTPStatusError as error:
+                        retry_error = error
+                        status = error.response.status_code
+                        retryable = status in {408, 429} or status >= 500
+                        failure = f"HTTP {status}"
+                    except httpx.TransportError as error:
+                        retry_error = error
+                        retryable = True
+                        failure = type(error).__name__
+
+                    if not retryable or retry_attempt == LIVE_MAX_TRANSIENT_RETRIES:
+                        raise ReaderUnavailable(
+                            f"live model request failed after {retry_attempt + 1} "
+                            f"attempt(s): {failure}"
+                        ) from retry_error
+                    await asyncio.sleep(LIVE_RETRY_BACKOFF_SECONDS[retry_attempt])
+
                 try:
                     intent = MeetingIntent.model_validate(json.loads(content))
                     return ReaderOutput(
@@ -174,10 +189,10 @@ class ReaderLLM:
                         model=model,
                         tokens=tokens,
                         cost_usd=round(tokens / 1_000_000 * 0.15, 6),
-                        repaired=attempt > 0,
+                        repaired=repair_attempt > 0,
                     )
                 except (json.JSONDecodeError, ValidationError) as error:
-                    if attempt == 1:
+                    if repair_attempt == 1:
                         raise ReaderUnavailable(f"model returned invalid JSON twice: {error}") from error
                     messages.append({"role": "assistant", "content": content})
                     messages.append(
@@ -187,6 +202,53 @@ class ReaderLLM:
                         }
                     )
         raise ReaderUnavailable("model unavailable")
+
+    @staticmethod
+    async def _stream_completion(
+        client: httpx.AsyncClient,
+        base_url: str,
+        model: str,
+        messages: list[dict[str, str]],
+        api_key: str,
+    ) -> tuple[str, int]:
+        content: list[str] = []
+        tokens = 0
+        async with client.stream(
+            "POST",
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": model,
+                "messages": messages,
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError as error:
+                    raise ReaderUnavailable("live model returned an invalid stream event") from error
+                if "error" in event:
+                    raise ReaderUnavailable("live model returned a stream error")
+                tokens += int((event.get("usage") or {}).get("total_tokens", 0) or 0)
+                choices = event.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    text = delta.get("content")
+                    if text is not None:
+                        if not isinstance(text, str):
+                            raise ReaderUnavailable("live model returned non-text content")
+                        content.append(text)
+        return "".join(content), tokens
 
     @staticmethod
     def _repair(payload: Any) -> MeetingIntent | None:
