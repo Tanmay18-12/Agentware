@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi.testclient import TestClient
 
 from helpers import base_prefs, make_world
@@ -131,3 +133,37 @@ def test_loopback_without_token_stays_open(tmp_path):
     client = TestClient(create_app(_services_with(tmp_path)))
 
     assert client.get("/api/state").status_code == 200
+
+
+def test_state_shows_why_each_run_ended_where_it_did(tmp_path):
+    world = make_world(tmp_path, prefs=base_prefs(min_notice_hours=0), busy=[])
+    services = Services(
+        settings=world.settings,
+        bus=world.bus,
+        mail=world.mail,
+        calendar=world.calendar,
+        kill=world.kill,
+        orchestrator=world.orchestrator,
+    )
+    client = TestClient(create_app(services))
+    assert client.get("/api/state").json()["decisions"] == []
+
+    envelope = world.ingest(
+        {
+            "from": "ceo@company.com",
+            "subject": "Board sync",
+            "body": "Can we meet {{D1_1000}} for 30 minutes?",
+        }
+    )
+    summary = asyncio.run(world.orchestrator.handle(envelope))
+
+    [run] = client.get("/api/state").json()["decisions"]
+    assert run["run_id"] == summary.run_id
+    assert run["outcome"] == "ESCALATED"
+    assert run["decision"] == "ESCALATE"
+    kinds = [entry["type"] for entry in run["entries"]]
+    labels = [entry["label"] for entry in run["entries"]]
+    assert "decision" in kinds
+    assert "approval_queued" in kinds
+    assert "ESCALATE" in labels
+    assert all(entry["detail"] for entry in run["entries"] if entry["type"] == "decision")
