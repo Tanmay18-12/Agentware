@@ -10,6 +10,7 @@ $ cp .env.example .env
 $ uv sync --extra dev
 $ make demo          # seed sandbox + full offline end-to-end run
 $ uv run meetingpilot simulate-counterparties # multi-turn local mail scenarios
+$ uv run python scripts/eval.py              # 21 deterministic local-only evaluations
 ```
 
 `make demo` needs **no API keys and no network**. `MOCK_MODE=1` and `LLM_MODE=cassette` are the
@@ -95,6 +96,14 @@ use the hash-chained JSONL event traces.
 - **Live Reader.** Live responses stream as server-sent events, transient HTTP/transport failures
   receive bounded retries, and invalid structured output gets one repair attempt. Cassette remains
   the default for offline judging.
+- **Bounded preference memory.** For eligible senders, the app remembers only an explicit
+  first-person preferred meeting duration from a screened message. It stores the normalized sender
+  address and an allowed duration (not message text), applies it only when a later meeting request
+  omits duration, and never overrides explicit request values or owner policy.
+- **Offline evaluation.** `uv run python scripts/eval.py` runs 21 synthetic scenarios with mock
+  mail/calendar adapters and the stub Reader in isolated temporary state. It reports decision
+  correctness, autonomous completion, and audit-chain rates; it makes no provider calls and writes
+  no traces into the repository.
 
 See [`AGENT.md`](AGENT.md) for the stage/tool tables and [`SAFETY.md`](SAFETY.md) for the
 rule → code → test mapping behind the four safety features.
@@ -111,6 +120,7 @@ meetingpilot resume --ack             # clear HALTED state, requires explicit ac
 meetingpilot explain RUN_ID           # human-readable timeline
 meetingpilot replay RUN_ID            # re-run from recorded inputs, assert identical decisions
 meetingpilot verify-chain [RUN_ID]    # detect tampering in the audit trail
+uv run python scripts/eval.py         # deterministic local-only evaluation
 meetingpilot serve                    # dashboard + SSE
 ```
 
@@ -183,6 +193,9 @@ curl -u owner:owner -X PUT http://127.0.0.1:5232/owner/meetingpilot/busy.ics \
 - Only non-`.ics` attachments are ignored, not parsed.
 - One calendar, one owner. No multi-user, no delegation, no shared mailboxes.
 - Multi-party external invites are deferred, not auto-confirmed.
+- Preference memory is intentionally narrow: explicit eligible-sender duration preferences only.
+  It is not a general conversation memory, does not store raw message bodies, and is bounded to the
+  latest 100 sender entries in local SQLite.
 - `LLM_MODE=live` sends sanitized email text to a third-party model; keep `cassette` for demos.
 
 ## License

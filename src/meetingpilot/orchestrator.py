@@ -25,6 +25,10 @@ from .pipeline.composer import (
 )
 from .pipeline.ingest import DuplicateMessage, Ingest, MalformedMessage
 from .pipeline.prefilter import prefilter
+from .preference_memory import (
+    apply_sender_duration_preference,
+    extract_explicit_duration_preference,
+)
 from .pipeline.reader_llm import ReaderLLM, ReaderUnavailable
 from .pipeline.scheduler import SlotCandidate, compute_slots
 from .pipeline.screen import ScreenResult, risk_flags, screen
@@ -442,6 +446,44 @@ class Orchestrator:
         )
         resume_state = thread if thread_sender_matches else None
         intent = self._resume_thread_intent(envelope, reading.intent, resume_state)
+        sender = envelope.from_addr.strip().lower()
+        sender_parts = sender.rsplit("@", 1)
+        sender_domain = sender_parts[-1] if len(sender_parts) == 2 else ""
+        memory_eligible = bool(
+            sender_domain
+            and self.prefs.domain_allowed(sender_domain)
+            and sender_domain in self.owner_policy.booking_domains(self.prefs)
+        )
+        duration_limit = self.owner_policy.max_duration_min
+        if memory_eligible:
+            intent, memory_applied = apply_sender_duration_preference(
+                intent,
+                envelope.body_text,
+                self.store.get_sender_preference(sender),
+                self.prefs.allowed_durations,
+                duration_limit,
+            )
+            if memory_applied:
+                self.bus.emit(
+                    run_id,
+                    "reader_llm",
+                    "sender_preference_applied",
+                    {"duration_min": intent.duration_min, "source": "explicit_prior_preference"},
+                )
+            if intent.kind == "meeting_request" and not intent.injection_suspected:
+                learned_duration = extract_explicit_duration_preference(
+                    envelope.body_text,
+                    self.prefs.allowed_durations,
+                    duration_limit,
+                )
+                if learned_duration is not None:
+                    self.store.set_sender_preference(sender, learned_duration)
+                    self.bus.emit(
+                        run_id,
+                        "reader_llm",
+                        "sender_preference_learned",
+                        {"duration_min": learned_duration, "source": "explicit_sender_statement"},
+                    )
         summary.triage_category = classify_email(
             envelope, intent=intent, screening=screening
         )
@@ -1358,7 +1400,13 @@ class Orchestrator:
         reasons: list[str],
         *,
         send_holding_reply: bool | None = None,
+        outcome: str = "DEFERRED",
+        thread_status: str | None = None,
     ) -> None:
+        if outcome not in {"DEFERRED", "COMPENSATED"}:
+            raise ValueError(f"invalid deferred outcome: {outcome}")
+        if thread_status not in {None, "closed", "rescheduling"}:
+            raise ValueError(f"invalid deferred thread status: {thread_status}")
         subject, body = render_holding_reply()
         item_id = f"defer_{uuid.uuid4().hex[:10]}"
         payload = {
@@ -1382,7 +1430,18 @@ class Orchestrator:
                 or (previous["status"] == "awaiting_sender" and not previous_sender_matches)
             )
         )
-        if not preserve_thread_state:
+        if thread_status is not None:
+            self.store.set_thread_state(
+                envelope.thread_id,
+                run_id,
+                thread_status,
+                {
+                    "deferred_item_id": item_id,
+                    "sender": envelope.from_addr,
+                    "reasons": payload["reasons"],
+                },
+            )
+        elif not preserve_thread_state:
             self.store.set_thread_state(
                 envelope.thread_id,
                 run_id,
@@ -1435,7 +1494,7 @@ class Orchestrator:
             payload["draft_created"] = draft.allowed and draft.executed
         payload["holding_reply_sent"] = bool(sent and sent.allowed and sent.executed)
         self.store.update_deferred_item(item_id, payload)
-        summary.outcome = "DEFERRED"
+        summary.outcome = outcome
         summary.decision = "DEFER"
         for reason in payload["reasons"]:
             if reason not in summary.reasons:
@@ -1535,7 +1594,9 @@ class Orchestrator:
             if event.get("agent_tag") != AGENT_TAG:
                 problems.append("event is not agent-tagged")
 
-        if read_back.allowed and event:
+        if read_back.allowed and read_back.executed and event:
+            if event.get("end_utc") != booking.get("end_utc"):
+                problems.append("event end does not match the confirmed slot")
             busy = await self._act(
                 run_id,
                 "verify",
@@ -1544,25 +1605,45 @@ class Orchestrator:
                 envelope,
                 fresh=True,
             )
-            for interval in busy.result or []:
-                if interval.get("event_id") == event_id:
-                    continue
-                if interval["start_utc"] < booking["end_utc"] and interval["end_utc"] > booking["start_utc"]:
-                    problems.append("overlap detected on post-commit verification")
-                    break
+            if not busy.allowed or not busy.executed:
+                problems.append("post-commit free/busy verification was unavailable")
+            else:
+                for interval in busy.result or []:
+                    if interval.get("event_id") == event_id:
+                        continue
+                    if interval["start_utc"] < booking["end_utc"] and interval["end_utc"] > booking["start_utc"]:
+                        problems.append("overlap detected on post-commit verification")
+                        break
 
         if problems:
             summary.errors.extend(problems)
-            await self._act(
+            compensation = await self._act(
                 run_id, "verify", "calendar.cancel_own_hold", {"event_id": event_id}, envelope
             )
-            self.bus.emit(run_id, "verify", "verification_failed", {"problems": problems})
+            compensation_succeeded = bool(
+                compensation.allowed
+                and compensation.executed
+                and (compensation.result or {}).get("ok", True)
+            )
+            if not compensation_succeeded:
+                problems.append("compensating cancellation could not be verified")
+                summary.errors.append("compensating cancellation could not be verified")
+            self.bus.emit(
+                run_id,
+                "verify",
+                "verification_failed",
+                {
+                    "problems": problems,
+                    "compensation_succeeded": compensation_succeeded,
+                },
+            )
             await self._defer(
                 run_id,
                 envelope,
                 summary,
                 problems,
-                outcome="COMPENSATED",
+                outcome="COMPENSATED" if compensation_succeeded else "DEFERRED",
+                thread_status="closed" if compensation_succeeded else "rescheduling",
             )
         else:
             self.bus.emit(run_id, "verify", "verified", {"event_id": event_id})

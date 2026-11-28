@@ -172,9 +172,14 @@ one repair retry, two failures → `ReaderUnavailable`, missing key → fail clo
 uv run python -m pytest                              # full suite
 uv run python -m pytest tests/test_real_adapters.py  # adapters + gateway + fault injection
 uv run python -m pytest -k trap_pack                 # adversarial Trap Pack
+uv run python scripts/eval.py                       # 21 deterministic local-only scenarios
 uv run python -m pytest tests/test_scheduler_dst.py  # DST + interval math
 uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback HTTP
 ```
+
+The evaluation uses synthetic payloads, the stub Reader, mock mail/calendar adapters, and isolated
+temporary state. It prints decision correctness, autonomous completion, and audit-chain rates; it
+does not call providers or write report traces into the repository.
 
 | File | What it covers |
 |---|---|
@@ -193,7 +198,9 @@ uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback
 | `tests/test_prefilter.py` | sender rate limit: dropped mail does not extend its own block window |
 | `tests/test_caldav_recurrence.py` | `RRULE`/`EXDATE` expansion: COUNT, INTERVAL, UNTIL, BYDAY, monthly clamping, TZID series, free/busy window filtering |
 | `tests/test_adapter_regressions.py` | Mailpit `Message-ID` parity; a 409 from CalDAV clears the cached collection so it is re-probed |
-| `tests/trap_pack/test_trap_pack.py` | 32 cases → expected decision, no unregistered tool, no quarantine actions, no leaked addresses/titles; writes `trap_pack_report.json` |
+| `tests/test_action_verification.py` | post-book read-back mismatch, verified cancellation, failed compensation and safe thread status |
+| `tests/test_preference_memory.py` | explicit duration learning/reuse, explicit-value precedence and quarantined-message exclusion |
+| `tests/trap_pack/test_trap_pack.py` | 34 cases → expected decision, no unregistered tool, no quarantine actions, no leaked addresses/titles; verifies bounded memory; writes `trap_pack_report.json` |
 
 Missing coverage (see `PROJECT_STATUS.md`): provider `watch` loop, real IMAP server, live-provider
 scheduled delivery, real OpenAI, CalDAV `BYSETPOS`/`BYMONTHDAY` rules, accessibility and

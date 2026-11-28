@@ -24,6 +24,11 @@ side effect.
 6. **Timers are persisted and policy-gated.** The watcher and dashboard worker run due scheduler
    jobs from SQLite. Scheduled sends and owner digests use scheduler-only tools through the same
    gateway; the digest recipient must equal the configured owner address.
+7. **Memory is narrow and subordinate to policy.** Only a clear first-person preferred duration
+   from screened mail by an allowed auto-book sender is stored. The local database retains the
+   normalized sender address and duration only (at most 100 senders); memory fills a missing
+   duration on a later meeting request, never replaces an explicit duration, and still passes the
+   normal validator, decision checks, and P5 gateway limits.
 
 ## The 10 stages
 
@@ -37,7 +42,7 @@ side effect.
 | 6 | Schedule | code | ranked `SlotCandidate`s from free/busy + prefs | provider error after retries → DEFER |
 | 7 | Decide | code; optional bounded planner | BOOK / PROPOSE / CLARIFY / DEFER / FILE / QUARANTINE | fixed decision on planner failure |
 | 8 | Act | code via gateway | hold → re-check → confirm, reply, label, follow-up | block → safer action or deferred digest item |
-| 9 | Verify | code | read back event, confirm no overlap, compensate if wrong | mismatch → cancel own event + alert |
+| 9 | Verify | code | read back confirmed status, start/end, ownership tag, and fresh free/busy; verify compensation | mismatch → cancel own event; verified cancel → `COMPENSATED`, failed cancel → owner review |
 | 10 | Record | code | run summary, triage category/action, minutes saved, cost, `human_interventions = 0` | n/a |
 
 ## Dual-LLM quarantine
@@ -53,6 +58,11 @@ side effect.
   original envelope's identity headers only.
 - Cassette mode replays a recorded intent keyed by `sha256(message_id)`, so demos are deterministic
   while the live path is unchanged. Stub mode is a rule-based extractor used by the test suite.
+- Persistent preference memory is applied after Reader output and only to a meeting request with
+  no duration phrase in its body. A clean, eligible sender can teach one allowed duration through
+  an explicit `I/we prefer N-minute...` statement; ambiguous, unsupported, out-of-policy, or
+  quarantined content is not learned. Audit events contain the duration and action only, not the
+  sender address or message text.
 
 ## Tool registry (the only callable tools)
 

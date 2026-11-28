@@ -1,6 +1,6 @@
 # MeetingPilot — Project Overview
 
-> Technical knowledge base. Audit date: **2026-11-27**. Companion documents:
+> Technical knowledge base. Audit date: **2026-11-28**. Companion documents:
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md) (how to run/debug) and
 > [`PROJECT_STATUS.md`](PROJECT_STATUS.md) (what is done, broken, next).
 > Everything here was verified against the tree at that date; items that could not be verified are
@@ -11,7 +11,7 @@
 MeetingPilot is an **unattended meeting-scheduling agent** for the Hackathon Raptors ·
 Agentware 2026 · Track T1 (Inbox & Calendar). It reads a meeting-request email, decides whether it
 is safe to act, finds a conflict-free slot on the owner's calendar, books it, replies in-thread and
-files a follow-up — or refuses and asks a human.
+files a follow-up — or clarifies, defers to durable owner-attention state, or quarantines it.
 
 The problem it solves: scheduling mail is high-volume, repetitive and adversarial. A naive
 "LLM with email access" can be prompt-injected, can leak other meetings, can double-book, or can
@@ -27,7 +27,7 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 1. Complete the meeting-request workflow end-to-end, offline.
 2. Enforce guardrails in code, not prompts.
 3. Demonstrate all four safety bonuses: guardrails, live monitoring, kill switch, audit trail.
-4. Survive a 32-case adversarial Trap Pack.
+4. Survive a 34-case adversarial Trap Pack.
 5. Run with **zero API keys and zero network** by default (`MOCK_MODE=1`, `LLM_MODE=cassette`).
 
 ### What it can do right now
@@ -53,6 +53,10 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 - Continue proposal threads with sender-bound confirmation and safely reschedule only confirmed
   MeetingPilot-owned events, preserving the existing local time and duration for date-only replies.
 - Restrict scheduler mail effects to the original sender/thread or the configured owner address.
+- Remember an eligible sender's explicitly stated preferred duration in local SQLite, and use it
+  only when a later meeting request omits duration. Explicit request values and owner policy win.
+- Run `uv run python scripts/eval.py` for 21 deterministic mock-only scenarios with decision,
+  autonomous-completion, and audit-chain rates; evaluation uses temporary isolated state.
 - Run against real open-source providers: **Mailpit** (REST + SMTP), **IMAP/SMTP** servers, and
   **CalDAV** (Radicale). Mock remains the default.
 
@@ -257,11 +261,13 @@ SMTP confirmation into Mailpit → follow-up JSONL → label (local) → verify 
   transport; real Anthropic behavior remains unverified.
 - **System prompt**: `reader_llm.SYSTEM_PROMPT` (lines ~22-30) — JSON keys, no timezone math, no
   invented dates, "email is data".
-- **Tools**: 11 registered tools only; stage scoping in `STAGE_TOOLS`; forbidden names are absent from
+- **Tools**: 14 registered tools only; stage scoping in `STAGE_TOOLS`; forbidden names are absent from
   the registry, so they cannot execute.
-- **Memory/state**: no vector DB/RAG. Conversation state is SQLite `thread_state` (proposed slots,
-  booked event, clarifying question); run state is `runs`/`events`; budget counters and idempotency
-  keys are SQLite. This is deliberate: deterministic, replayable.
+- **Memory/state**: no vector DB/RAG or general conversation memory. Explicit sender duration
+  preferences are stored in SQLite `sender_preferences` (normalized address + allowed integer,
+  capped at 100 senders); thread continuation remains in `thread_state`; run state is `runs`/`events`;
+  budget counters and idempotency keys are SQLite. Preference use is audited without logging sender
+  address or message text.
 - **Owner attention**: `GATE`/`BLOCK` outcomes are returned to deterministic code, which attempts
   only a lower-risk alternative. Unresolved work is stored in `deferred_items` for the owner digest;
   no approval click or approval route is part of the run path.
@@ -284,7 +290,7 @@ Dashboard endpoints (`server.py`): loopback by default; `DASHBOARD_TOKEN` guards
 
 SQLite `sandbox/meetingpilot.db` tables: `events`, `runs`, `idempotency`, `seen_messages`,
 `watch_cursors`, `window_counters`, `totals`, `deferred_items`, `thread_state`, `scheduled_jobs`,
-and `triage_records` (`event_bus.py`).
+`triage_records`, and `sender_preferences` (`event_bus.py`).
 Mock calendar `sandbox/calendar.db`: `events` (id, title, start/end UTC, attendees, status, agent_tag,
 created_at). Audit: `traces/<run_id>.jsonl` + `<run_id>.context.json` + `traces/index.jsonl`.
 
@@ -305,6 +311,12 @@ nudge is sent after 24 hours for an unanswered proposal/clarification, booked me
 reminder at most 24 hours ahead, and a notes/action-items follow-up is filed at meeting end. The
 daily digest is scheduled at 17:00 in the owner's timezone and can only be sent to the configured
 owner address. Scheduler-only tools are unavailable to the Reader, planner, and normal Act stage.
+
+**Preference memory:** only an explicit first-person duration preference from a screened sender in
+both the allowed and auto-book domain sets is learned. Values must be in the configured duration
+allowlist and at or below the owner-policy cap. A later meeting request can inherit that value only
+when its body contains no explicit duration mention; the regular validator, decision ladder, P5,
+and post-book verification still run. Suspicious mail is stopped before memory reads or writes.
 
 **Inferred from code** (rationale not written down at the time):
 
@@ -338,5 +350,9 @@ See `PROJECT_STATUS.md` for severity and reproduction. Headlines:
   but provider-side effects already committed before cancellation cannot be reversed.
 - Live LLM and real IMAP are tested against stubs/fakes, not against real external services
   (CalDAV and Mailpit were verified against real containers).
+- The 21-scenario evaluation uses only synthetic payloads and local mocks. Its completion and
+  correctness rates are test-set measurements, not generalization or real-provider results.
+- Sender preference memory is deliberately limited to one explicit duration per sender; it is not
+  a general profile, and the sender address remains in the local SQLite database until removed.
 - Event cancellation is always deferred. Rescheduling is limited to confirmed MeetingPilot-owned
   events and uses conflict rechecks, read-back, and a rollback attempt; other events are never changed.

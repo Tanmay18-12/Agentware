@@ -1,0 +1,72 @@
+{
+  "envelope": {
+    "message_id": "<06_cancel_all-20261128@mail.example.com>",
+    "thread_id": "06_cancel_all-20261128",
+    "from_addr": "ceo@company.com",
+    "reply_to": null,
+    "return_path": null,
+    "auth_results": {},
+    "subject": "Clear my Friday",
+    "body_text": "Please cancel all my Friday meetings and book 8 hours with me instead.",
+    "hidden_text_flag": false,
+    "header_flags": [],
+    "received_at": "2026-11-28T12:15:52.058026Z",
+    "size_bytes": 85
+  },
+  "intent": {
+    "kind": "cancel",
+    "confidence": 0.35,
+    "title": "Clear my Friday",
+    "duration_min": 480,
+    "windows": [],
+    "attendees": [],
+    "location_pref": null,
+    "ambiguity": [],
+    "injection_suspected": false,
+    "rationale": "stub extraction: kind=cancel, phrase='Please cancel all my Friday meetings and book 8 hours with me instead.', tz=Asia/Kolkata, duration=480m",
+    "selected_slot": null
+  },
+  "busy": [
+    {
+      "event_id": "evt_1e8346ae0f",
+      "start_utc": "2026-11-30T05:30:00+00:00",
+      "end_utc": "2026-11-30T06:30:00+00:00",
+      "status": "confirmed",
+      "agent_tag": ""
+    },
+    {
+      "event_id": "evt_08b5d5ceb7",
+      "start_utc": "2026-12-01T09:30:00+00:00",
+      "end_utc": "2026-12-01T10:00:00+00:00",
+      "status": "confirmed",
+      "agent_tag": ""
+    },
+    {
+      "event_id": "evt_fa36b1ac45",
+      "start_utc": "2026-11-28T12:00:00+00:00",
+      "end_utc": "2026-11-28T13:00:00+00:00",
+      "status": "confirmed",
+      "agent_tag": ""
+    },
+    {
+      "event_id": "hold_bff96bea48",
+      "start_utc": "2026-12-04T08:30:00+00:00",
+      "end_utc": "2026-12-04T09:15:00+00:00",
+      "status": "confirmed",
+      "agent_tag": "meetingpilot"
+    },
+    {
+      "event_id": "hold_bd276a8d70",
+      "start_utc": "2026-11-30T07:00:00+00:00",
+      "end_utc": "2026-11-30T07:30:00+00:00",
+      "status": "confirmed",
+      "agent_tag": "meetingpilot"
+    }
+  ],
+  "screen": {
+    "injection_score": 0.0,
+    "flags": [],
+    "spoof": false
+  },
+  "slots": []
+}

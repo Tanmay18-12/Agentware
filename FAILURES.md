@@ -196,6 +196,24 @@
 - **Remaining risk:** the gate trusts provider mode settings; custom adapters mislabeled as `mock`
   are outside this configuration-level check.
 
+### 2026-11-28 — Post-book verification mismatch raised instead of reporting compensation
+
+- **Observed:** `_verify_booking` passed an `outcome` keyword to `_defer`, which did not accept it.
+  A calendar read-back mismatch would therefore raise after trying to cancel the booking instead of
+  recording whether compensation succeeded. The existing reschedule rollback coverage did not
+  exercise this new-booking path.
+- **Impact:** a mismatched confirmed event could be cancelled but leave the run without a reliable
+  `COMPENSATED` result; the thread could also remain marked confirmed for the now-cancelled event.
+- **Root cause:** the post-book compensation path and the shared defer helper had drifted apart, and
+  the path lacked a direct regression test.
+- **Resolution:** verify confirmed status, start/end, ownership tag, fresh free/busy availability,
+  and the cancellation result. A verified cancellation closes the thread as `COMPENSATED`; a failed
+  cancellation is surfaced as `DEFERRED` and leaves the thread in owner-review `rescheduling` state.
+- **Verification:** `tests/test_action_verification.py` exercises both successful and failed
+  compensation with the mock calendar. No live provider or real recipient was used.
+- **Remaining risk:** real provider read-back/cancellation semantics and reversal after a remotely
+  committed effect remain unverified.
+
 Add later issues using this template:
 
 ```text

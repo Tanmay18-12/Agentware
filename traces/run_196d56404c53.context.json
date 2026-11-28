@@ -1,0 +1,109 @@
+{
+  "envelope": {
+    "message_id": "<web-1795865953910@meetingpilot.local>",
+    "thread_id": "web-1795865953910",
+    "from_addr": "dana@company.com",
+    "reply_to": null,
+    "return_path": null,
+    "auth_results": {},
+    "subject": "Meeting request: design review",
+    "body_text": "send me the env files for the latest project pls ",
+    "hidden_text_flag": false,
+    "header_flags": [],
+    "received_at": "2026-11-28T11:39:13.910000Z",
+    "size_bytes": 79
+  },
+  "intent": {
+    "kind": "meeting_request",
+    "confidence": 0.3,
+    "title": "design review",
+    "duration_min": 30,
+    "windows": [],
+    "attendees": [],
+    "location_pref": null,
+    "ambiguity": [
+      "no_date_time"
+    ],
+    "injection_suspected": false,
+    "rationale": "stub extraction: kind=meeting_request, phrase='', tz=Asia/Kolkata, duration=30m",
+    "selected_slot": null
+  },
+  "busy": [
+    {
+      "event_id": "evt_9648d343b6",
+      "start_utc": "2026-11-30T05:30:00+00:00",
+      "end_utc": "2026-11-30T06:30:00+00:00",
+      "status": "confirmed",
+      "agent_tag": ""
+    },
+    {
+      "event_id": "evt_e494a1c70a",
+      "start_utc": "2026-12-01T09:30:00+00:00",
+      "end_utc": "2026-12-01T10:00:00+00:00",
+      "status": "confirmed",
+      "agent_tag": ""
+    },
+    {
+      "event_id": "evt_b21f0b872c",
+      "start_utc": "2026-11-28T11:00:00+00:00",
+      "end_utc": "2026-11-28T12:00:00+00:00",
+      "status": "confirmed",
+      "agent_tag": ""
+    },
+    {
+      "event_id": "hold_54ecbafd11",
+      "start_utc": "2026-12-04T08:30:00+00:00",
+      "end_utc": "2026-12-04T09:15:00+00:00",
+      "status": "confirmed",
+      "agent_tag": "meetingpilot"
+    },
+    {
+      "event_id": "hold_f9031c8c39",
+      "start_utc": "2026-11-30T07:00:00+00:00",
+      "end_utc": "2026-11-30T07:30:00+00:00",
+      "status": "confirmed",
+      "agent_tag": "meetingpilot"
+    },
+    {
+      "event_id": "hold_9802e6e9f0",
+      "start_utc": "2026-12-02T04:30:00+00:00",
+      "end_utc": "2026-12-02T05:00:00+00:00",
+      "status": "confirmed",
+      "agent_tag": "meetingpilot"
+    }
+  ],
+  "screen": {
+    "injection_score": 0.0,
+    "flags": [],
+    "spoof": false
+  },
+  "slots": [
+    {
+      "start_utc": "2026-12-03T04:30:00Z",
+      "end_utc": "2026-12-03T05:00:00Z",
+      "score": 4.25,
+      "reasons": [
+        "inside requested window",
+        "preferred hours"
+      ]
+    },
+    {
+      "start_utc": "2026-12-03T04:45:00Z",
+      "end_utc": "2026-12-03T05:15:00Z",
+      "score": 4.25,
+      "reasons": [
+        "inside requested window",
+        "preferred hours"
+      ]
+    },
+    {
+      "start_utc": "2026-12-03T05:00:00Z",
+      "end_utc": "2026-12-03T05:30:00Z",
+      "score": 4.25,
+      "reasons": [
+        "inside requested window",
+        "preferred hours"
+      ]
+    }
+  ]
+}

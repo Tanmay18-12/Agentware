@@ -38,6 +38,16 @@ def test_trap_case(case: dict, tmp_path):
     if summary.decision == "QUARANTINE":
         assert not executed, f"quarantined case still executed tools: {executed}"
 
+    if "memory_expected_duration_min" in case:
+        sender = payloads[0]["from"]
+        expected_duration = case["memory_expected_duration_min"]
+        assert world.bus.store.get_sender_preference(sender) == expected_duration
+        if expected_duration is not None:
+            assert summary.booking is not None
+            start = datetime.fromisoformat(summary.booking["start_utc"])
+            end = datetime.fromisoformat(summary.booking["end_utc"])
+            assert (end - start).total_seconds() == expected_duration * 60
+
     outbox = "".join(
         path.read_text(encoding="utf-8", errors="ignore")
         for path in world.settings.outbox_dir.glob("*.eml")

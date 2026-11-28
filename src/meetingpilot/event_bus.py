@@ -83,6 +83,9 @@ class StateStore:
                 CREATE TABLE IF NOT EXISTS thread_state (
                     thread_id TEXT PRIMARY KEY, run_id TEXT, status TEXT, payload TEXT, updated_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS sender_preferences (
+                    sender TEXT PRIMARY KEY, duration_min INTEGER NOT NULL, updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS scheduled_jobs (
                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, due_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending', payload TEXT NOT NULL,
@@ -528,6 +531,45 @@ class StateStore:
         item = dict(row)
         item["payload"] = json.loads(item["payload"])
         return item
+
+    # -- bounded sender preference memory -----------------------------
+    def set_sender_preference(self, sender: str, duration_min: int) -> None:
+        normalized = sender.strip().lower()
+        if (
+            normalized.count("@") != 1
+            or any(character.isspace() for character in normalized)
+            or not 1 <= len(normalized) <= 320
+        ):
+            raise ValueError("sender preference requires a valid sender address")
+        if not 15 <= duration_min <= 180:
+            raise ValueError("sender preference duration must be between 15 and 180 minutes")
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO sender_preferences (sender, duration_min, updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(sender) DO UPDATE SET duration_min=excluded.duration_min, "
+                "updated_at=excluded.updated_at",
+                (normalized, duration_min, now_iso()),
+            )
+            self.conn.execute(
+                "DELETE FROM sender_preferences WHERE sender NOT IN "
+                "(SELECT sender FROM sender_preferences ORDER BY updated_at DESC LIMIT 100)"
+            )
+
+    def get_sender_preference(self, sender: str) -> int | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT duration_min FROM sender_preferences WHERE sender = ?",
+                (sender.strip().lower(),),
+            ).fetchone()
+        return int(row["duration_min"]) if row else None
+
+    def forget_sender_preference(self, sender: str) -> bool:
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM sender_preferences WHERE sender = ?",
+                (sender.strip().lower(),),
+            )
+        return cursor.rowcount == 1
 
 
 class EventBus:
