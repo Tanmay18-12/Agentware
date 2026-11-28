@@ -17,6 +17,7 @@ import pytest
 
 from helpers import base_prefs, make_world, next_business_day
 from meetingpilot.config import Settings
+from meetingpilot.kill_switch import KillSwitch
 from meetingpilot.pipeline.reader_llm import ReaderLLM, ReaderUnavailable
 from meetingpilot.schemas import EmailEnvelope
 
@@ -58,8 +59,14 @@ class _Handler(BaseHTTPRequestHandler):
                     }
                 ]
             }
-            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
-            self.wfile.flush()
+            try:
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            except OSError:
+                return
+            if offset == 0 and self.server.stub.block_stream:  # type: ignore[attr-defined]
+                self.server.stub.chunk_sent.set()  # type: ignore[attr-defined]
+                self.server.stub.release_stream.wait(timeout=5)  # type: ignore[attr-defined]
         usage = {"choices": [], "usage": {"total_tokens": reply.get("tokens", 40)}}
         self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode("utf-8"))
         self.wfile.flush()
@@ -74,6 +81,9 @@ class StubModel:
     def __init__(self) -> None:
         self.requests: list[dict[str, object]] = []
         self.responses: list[dict[str, object]] = []
+        self.block_stream = False
+        self.chunk_sent = threading.Event()
+        self.release_stream = threading.Event()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.server.stub = self  # type: ignore[attr-defined]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -237,6 +247,36 @@ def test_live_mode_gives_up_after_two_invalid_replies(tmp_path, model):
     with pytest.raises(ReaderUnavailable, match="invalid JSON twice"):
         asyncio.run(reader.read(_envelope()))
     assert len(model.requests) == 2
+
+
+def test_kill_aborts_a_live_reader_stream(tmp_path, model):
+    model.queue(_intent())
+    model.block_stream = True
+    kill = KillSwitch(tmp_path / ".kill")
+    prefs = base_prefs()
+    reader = ReaderLLM(
+        Settings(root=tmp_path, llm_mode="live", prefs=prefs),
+        prefs,
+        kill.in_flight,
+    )
+
+    async def scenario():
+        task = asyncio.create_task(reader.read(_envelope()))
+        kill.track_task("reader-test", task)
+        assert await asyncio.to_thread(model.chunk_sent.wait, 2)
+        try:
+            status = await kill.trigger_async(by="test", reason="abort Reader stream")
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return status
+        finally:
+            model.release_stream.set()
+
+    status = asyncio.run(scenario())
+
+    assert status["kill_report"]["cancelled_in_flight_ops"] == [
+        {"name": "reader_llm_stream", "status": "cancelled"}
+    ]
 
 
 def test_live_mode_without_a_key_fails_closed(tmp_path, monkeypatch):

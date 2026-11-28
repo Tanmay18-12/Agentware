@@ -295,6 +295,9 @@ class _CalDavHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         stub = self.server.stub  # type: ignore[attr-defined]
         stub.requests.append("GET")
+        if stub.block_get:
+            stub.get_started.set()
+            stub.release_get.wait(timeout=3)
         if self.path not in stub.store:
             self._reply(404)
             return
@@ -340,6 +343,9 @@ class CalDavStub(_StubServer):
         self.store: dict[str, str] = {}
         self.requests: list[str] = []
         self.fail_reports = 0
+        self.block_get = False
+        self.get_started = threading.Event()
+        self.release_get = threading.Event()
 
 
 @pytest.fixture
@@ -375,6 +381,32 @@ def test_ics_roundtrip_and_cancel_flag():
 
     [cancelled] = parse_ics(render_ics("evt_1", "x", start, end, [], "CANCELLED"))
     assert cancelled["status"] == "cancelled"
+
+
+def test_kill_closes_an_inflight_caldav_request(caldav):
+    stub, settings, calendar = caldav
+    kill = KillSwitch(settings.kill_file)
+    calendar._ready = True
+    calendar.in_flight = kill.in_flight
+    stub.block_get = True
+
+    async def scenario():
+        task = asyncio.create_task(calendar.get_own_event("slow-event"))
+        kill.track_task("caldav-test", task)
+        assert await asyncio.to_thread(stub.get_started.wait, 2)
+        status = await kill.trigger_async(by="test", reason="close CalDAV request")
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return status
+
+    try:
+        status = asyncio.run(scenario())
+    finally:
+        stub.release_get.set()
+
+    assert status["kill_report"]["cancelled_in_flight_ops"] == [
+        {"name": "caldav_request", "status": "cancelled"}
+    ]
 
 
 def test_parse_ics_honours_tzid_duration_and_folding():

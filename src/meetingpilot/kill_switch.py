@@ -169,8 +169,6 @@ class KillSwitch:
             self._set(by, reason)
             self._write_sentinel(by, reason)
         await self.cancel_and_wait_tasks(except_task=asyncio.current_task())
-        cancellations = await self.in_flight.cancel_all()
-        self._record_cancellations(cancellations)
         self.complete_halt()
         return self.status()
 
@@ -315,6 +313,8 @@ class KillSwitch:
                 task.cancel()
                 cancelled.append(name)
             pending.append(task)
+        cancellations = await self.in_flight.cancel_all()
+        self._record_cancellations(cancellations)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         return cancelled
@@ -328,7 +328,5 @@ class KillSwitch:
         for task in tasks:
             if not task.done() and task.cancelling() == 0:
                 task.cancel()
-        cancellations = await self.in_flight.cancel_all()
-        self._record_cancellations(cancellations)
         await asyncio.gather(*tasks, return_exceptions=True)
         self.complete_halt()

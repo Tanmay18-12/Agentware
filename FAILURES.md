@@ -163,6 +163,22 @@
 - **Remaining risk:** a remote provider may have committed the send before cancellation closes its
   connection; live-provider behavior remains unverified.
 
+### 2026-11-28 — In-flight abort callbacks could be lost while cancelling tasks
+
+- **Observed:** kill handling cancelled tracked tasks and awaited their completion before invoking
+  registered provider-I/O abort callbacks. A task's cleanup could unregister its callback before
+  the kill handler took the callback snapshot.
+- **Impact:** task cancellation still propagated, but the explicit transport-close callback and its
+  cancellation report could be skipped for active Reader, SMTP, or CalDAV operations.
+- **Root cause:** callback cancellation was sequenced after awaiting cancelled tasks.
+- **Resolution:** request cancellation for all tracked tasks, invoke and record registered abort
+  callbacks while their registrations are still available, then await task completion.
+- **Verification:** regression tests kill a live Reader stream, blocking local SMTP and CalDAV
+  requests, a daily digest, and five concurrent jobs. The full 194-test suite and `make lint` pass;
+  the isolated seven-scenario mock demo verifies every run and index chain.
+- **Remaining risk:** these transport tests use local stubs only. Behavior against external provider
+  servers and effects already committed remotely remains unverified.
+
 Add later issues using this template:
 
 ```text

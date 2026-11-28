@@ -1,7 +1,7 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Specified Phases 1–7 are implemented and tested locally; Phases 1–6
-> are committed separately, and Phase 7 verification is complete before its separate commit.
+> Audit date: **2026-11-28**. Specified Phases 1–7 are implemented and tested locally; Phases 1–6,
+> the initial Phase 7 implementation, and its cancellation-coverage follow-up are committed separately.
 > Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
@@ -39,7 +39,7 @@ CI lives in
 | Persisted sender nudges, meeting reminders, wrap-up, daily digest | COMPLETE | `job_scheduler.py`, `event_bus.py`, `policy_gateway.py` | mock scheduler tests cover claiming, cancellation, reminder, wrap-up, owner-only digest; live delivery unverified |
 | Multi-turn thread lifecycle | COMPLETE | `orchestrator.py`, `event_bus.py` | proposal confirmation, sender-bound continuation, one nudge/close, and status migration covered by `tests/test_thread_lifecycle.py` and scheduler tests |
 | MeetingPilot-owned event rescheduling | COMPLETE | `orchestrator.py`, `policy_gateway.py` | in-place move with ownership check, fresh conflict check, read-back and rollback; foreign events are never changed |
-| Kill switch | COMPLETE | `kill_switch.py`, `policy_gateway.py`, `orchestrator.py`, `server.py` | Sentinel/API/CLI halt, task and provider-I/O cancellation, hold/draft cleanup, report and SSE; focused regressions |
+| Kill switch | COMPLETE | `kill_switch.py`, `policy_gateway.py`, `orchestrator.py`, `server.py` | Sentinel/API/CLI halt, task and provider-I/O cancellation, hold/draft cleanup, report and SSE; Reader, SMTP, CalDAV, digest, and concurrent-job cancellation regressions |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
 | Dashboard (SSE, feed, triage/jobs, simulate incoming mail, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/state` exposes triage counts and sanitized job summaries; simulation label updated; browser visual check not performed |
 | Mock mail/calendar adapters | COMPLETE | `adapters/mock_*.py` | demo + tests |
@@ -429,11 +429,12 @@ exposed the behavior. The barrier now covers dispatch startup only; cancellation
 the operation begins. The same test also verifies the job is marked cancelled and no mock message
 is written. Details are in `FAILURES.md`.
 
-**Verified:** the full **189-test** suite passes, `make lint` passes, and the isolated offline demo
+**Verified:** the full **194-test** suite passes, `make lint` passes, and the isolated offline demo
 completes all seven scenarios with each run chain and the index chain verified. Focused tests cover
-sentinel detection after resume, callback cancellation, cross-loop commit locks, interrupted
-scheduled jobs, tentative-hold rollback, draft removal, and dashboard/sentinel SSE broadcasts.
-All verification uses local mock transports; no external provider, credential, or recipient was
+sentinel detection after resume, callback cancellation for Reader streams and SMTP/CalDAV requests,
+daily digest and concurrent job cancellation, cross-loop commit locks, interrupted scheduled jobs,
+tentative-hold rollback, draft removal, and dashboard/sentinel SSE broadcasts. Verification used
+local mock transports and loopback HTTP stubs; no external provider, credential, or recipient was
 used.
 
 **Not verified:** cancellation behavior against live provider servers, dashboard browser interaction,

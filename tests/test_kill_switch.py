@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from helpers import make_world
 from meetingpilot.adapters.mock_calendar import MockCalendar
 from meetingpilot.adapters.mock_mail import MockMail
+from meetingpilot.adapters.smtp_mail import SmtpSender
 from meetingpilot.kill_switch import KillSwitch
 from meetingpilot.job_scheduler import JobScheduler
 from meetingpilot.orchestrator import Orchestrator
@@ -47,6 +49,17 @@ class SlowFreebusyCalendar(MockCalendar):
         result = await super().create_hold(*args, **kwargs)
         self.hold_created = True
         return result
+
+
+class SlowDigestMail(MockMail):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.started = asyncio.Event()
+
+    async def send_digest(self, *args, **kwargs):
+        self.started.set()
+        await asyncio.sleep(3)
+        return await super().send_digest(*args, **kwargs)
 
 
 def test_kill_cancels_a_run_in_flight(tmp_path):
@@ -159,6 +172,81 @@ def test_kill_cancels_and_reports_registered_io(tmp_path):
     assert status["kill_report"]["time_to_halt_ms"] is not None
 
 
+def test_kill_cancels_five_concurrent_job_tasks(tmp_path):
+    kill = KillSwitch(tmp_path / ".kill")
+
+    async def scenario():
+        started = asyncio.Event()
+        active = 0
+
+        async def running_job():
+            nonlocal active
+            active += 1
+            if active == 5:
+                started.set()
+            await asyncio.Event().wait()
+
+        tasks = [asyncio.create_task(running_job()) for _ in range(5)]
+        for index, task in enumerate(tasks):
+            kill.track_task(f"job-{index}", task)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        status = await kill.trigger_async(by="test", reason="cancel concurrent jobs")
+        return tasks, status
+
+    tasks, status = asyncio.run(scenario())
+
+    assert all(task.cancelled() for task in tasks)
+    assert status["kill_report"]["time_to_halt_ms"] is not None
+    assert status["kill_report"]["side_effects_after_kill"] == 0
+
+
+def test_kill_closes_an_inflight_smtp_session(tmp_path):
+    world = make_world(tmp_path / "smtp-kill")
+    started = threading.Event()
+    closed = threading.Event()
+
+    class BlockingSmtp:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def send_message(self, _message):
+            started.set()
+            closed.wait(timeout=3)
+
+        def close(self):
+            closed.set()
+
+        def quit(self):
+            pass
+
+    sender = SmtpSender(world.settings, smtp_factory=BlockingSmtp)
+    sender.in_flight = world.kill.in_flight
+
+    async def scenario():
+        task = asyncio.create_task(
+            sender.send(
+                to="dana@company.com",
+                subject="SMTP kill test",
+                body="Local mock only",
+                thread_id="smtp-kill",
+            )
+        )
+        world.kill.track_task("smtp-test", task)
+        assert await asyncio.to_thread(started.wait, 2)
+        status = await world.kill.trigger_async(by="test", reason="close SMTP session")
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return status
+
+    status = asyncio.run(scenario())
+
+    assert closed.is_set()
+    assert status["kill_report"]["cancelled_in_flight_ops"] == [
+        {"name": "smtp_send", "status": "cancelled"}
+    ]
+    assert not list(world.settings.outbox_dir.glob("*.eml"))
+
+
 def test_commit_lock_is_safe_across_event_loops(tmp_path):
     kill = KillSwitch(tmp_path / ".kill")
 
@@ -237,6 +325,37 @@ def test_kill_marks_a_scheduled_job_cancelled_and_finishes_its_run(tmp_path):
     completed, status = asyncio.run(scenario())
 
     run_id = f"run_job_{hashlib.sha256(job_id.encode()).hexdigest()[:12]}"
+    assert completed == 0
+    assert world.bus.store.get_scheduled_job(job_id)["status"] == "cancelled"
+    assert world.bus.store.get_run(run_id)["outcome"] == "HALTED"
+    assert not list(world.settings.outbox_dir.glob("*.eml"))
+    assert status["triggered"] is True
+
+
+def test_kill_cancels_a_daily_digest(tmp_path):
+    world = make_world(tmp_path / "digest-kill")
+    slow_mail = SlowDigestMail(world.settings)
+    world.mail = slow_mail
+    world.orchestrator.mail = slow_mail
+    world.orchestrator.runtime.mail = slow_mail
+    job_id = "daily-digest:kill-test"
+    world.bus.store.schedule_job(
+        job_id,
+        "daily_digest",
+        (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+        {"local_date": datetime.now(timezone.utc).date().isoformat()},
+    )
+    scheduler = JobScheduler(world)
+
+    async def scenario():
+        task = asyncio.create_task(scheduler.run_due_jobs(schedule_digest=False))
+        await asyncio.wait_for(slow_mail.started.wait(), timeout=1)
+        status = await world.kill.trigger_async(by="test", reason="stop digest")
+        return await task, status
+
+    completed, status = asyncio.run(scenario())
+    run_id = f"run_job_{hashlib.sha256(job_id.encode()).hexdigest()[:12]}"
+
     assert completed == 0
     assert world.bus.store.get_scheduled_job(job_id)["status"] == "cancelled"
     assert world.bus.store.get_run(run_id)["outcome"] == "HALTED"
