@@ -31,6 +31,69 @@ def is_loopback_host(host: str) -> bool:
     return (host or "").strip().strip("[]").lower() in LOOPBACK_HOSTS
 
 
+def _simulation_allowed(settings: Settings) -> bool:
+    return (
+        settings.mock_mode
+        and settings.llm_mode in {"cassette", "stub"}
+        and settings.planner_mode == "off"
+        and settings.mail_provider == "mock"
+        and settings.calendar_provider == "mock"
+    )
+
+
+def _recent_audit_events(services: Services) -> list[dict[str, Any]]:
+    allowed_fields = {
+        "tool_call": ("tool", "ok", "risk_tier"),
+        "policy_decision": ("tool", "verdict", "rule_ids", "explanation"),
+        "decision": ("kind", "reasons"),
+        "tool_cancelled": ("tool", "reason"),
+        "policy_violation": ("tool", "detail"),
+    }
+    rows = []
+    for run in services.bus.store.list_runs(20):
+        for event in services.bus.store.events(run["run_id"]):
+            fields = allowed_fields.get(event["type"])
+            if fields is None:
+                continue
+            payload = event.get("payload") or {}
+            rows.append(
+                {
+                    "seq": event["seq"],
+                    "ts": event["ts"],
+                    "run_id": event["run_id"],
+                    "step_id": event["step_id"],
+                    "type": event["type"],
+                    "payload": {key: payload[key] for key in fields if key in payload},
+                }
+            )
+    return sorted(rows, key=lambda event: (event["ts"], event["run_id"], event["seq"]))[-80:]
+
+
+def _thread_rows(services: Services) -> list[dict[str, Any]]:
+    visible_fields = (
+        "subject",
+        "sender",
+        "start_utc",
+        "question",
+        "pending_question",
+        "reasons",
+    )
+    return [
+        {
+            "thread_id": row["thread_id"],
+            "run_id": row["run_id"],
+            "status": row["status"],
+            "updated_at": row["updated_at"],
+            "payload": {
+                key: row["payload"][key]
+                for key in visible_fields
+                if key in row["payload"]
+            },
+        }
+        for row in services.bus.store.list_thread_states(limit=40)
+    ]
+
+
 async def _state(services: Services) -> dict[str, Any]:
     settings = services.settings
     store = services.bus.store
@@ -48,19 +111,31 @@ async def _state(services: Services) -> dict[str, Any]:
         triage_counts[row["category"]] = triage_counts.get(row["category"], 0) + 1
     jobs = store.list_scheduled_jobs(("pending", "running", "failed"))
     runs = store.list_runs(20)
+    autonomy = store.autonomy_metrics()
     return {
         "kill_switch": services.kill.status(),
         "runs": runs,
         "totals": {
-            "runs": len(runs),
+            "runs": autonomy["runs"],
             "minutes_saved": round(store.total("minutes_saved"), 1),
             "cost_today_usd": round(store.total(f"cost:{today}"), 4),
             "cost_per_run_cap_usd": settings.prefs.cost_per_run_usd,
             "sends": int(store.total("sends")),
             "bookings": int(store.total("bookings")),
             "violations": int(store.total("violations")),
-            "human_interventions": sum(int(run.get("human_interventions") or 0) for run in runs),
+            "human_interventions": autonomy["human_interventions"],
         },
+        "autonomy": {
+            **autonomy,
+            "human_action_free_run_pct": round(
+                100 * autonomy["autonomous_runs"] / autonomy["runs"]
+            )
+            if autonomy["runs"]
+            else 0,
+        },
+        "audit_events": _recent_audit_events(services),
+        "recent_event_timestamps": store.recent_event_timestamps(10),
+        "threads": _thread_rows(services),
         "deferred_items": store.list_deferred_items(),
         "triage_today": triage_counts,
         "scheduled_jobs": [
@@ -77,6 +152,7 @@ async def _state(services: Services) -> dict[str, Any]:
             "llm_mode": settings.llm_mode,
             "mail_provider": settings.mail_provider,
             "calendar_provider": settings.calendar_provider,
+            "simulation_allowed": _simulation_allowed(settings),
         },
     }
 
@@ -290,6 +366,14 @@ def create_app(services: Services | None = None, settings: Settings | None = Non
 
     @app.post("/api/inject")
     async def inject(request: Request) -> JSONResponse:
+        if not _simulation_allowed(services.settings):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "dashboard simulations require MOCK_MODE=1, cassette/stub LLM, "
+                    "mock mail/calendar providers, and PLANNER_MODE=off"
+                ),
+            )
         payload = await request.json()
         from .pipeline.ingest import Ingest
 

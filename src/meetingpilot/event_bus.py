@@ -7,7 +7,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +91,8 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS scheduled_jobs_due
                     ON scheduled_jobs(status, due_at);
+                CREATE INDEX IF NOT EXISTS events_ts
+                    ON events(ts);
                 CREATE TABLE IF NOT EXISTS triage_records (
                     message_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, category TEXT NOT NULL,
                     action TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL
@@ -152,6 +154,16 @@ class StateStore:
             ).fetchall()
         return [json.loads(row["record"]) for row in rows]
 
+    def recent_event_timestamps(self, seconds: int) -> list[str]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(
+            timespec="milliseconds"
+        ).replace("+00:00", "Z")
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT ts FROM events WHERE ts >= ? ORDER BY ts", (cutoff,)
+            ).fetchall()
+        return [row["ts"] for row in rows]
+
     # -- runs ----------------------------------------------------------
     def start_run(self, run_id: str, message_id: str, started_at: str) -> None:
         with self._lock, self.conn:
@@ -197,6 +209,17 @@ class StateStore:
                 "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?", (limit,)
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def autonomy_metrics(self) -> dict[str, int]:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS runs, "
+                "COALESCE(SUM(tool_calls), 0) AS tool_calls, "
+                "COALESCE(SUM(human_interventions), 0) AS human_interventions, "
+                "COALESCE(SUM(CASE WHEN COALESCE(human_interventions, 0) = 0 "
+                "THEN 1 ELSE 0 END), 0) AS autonomous_runs FROM runs"
+            ).fetchone()
+        return {key: int(row[key]) for key in row.keys()}
 
     def bump_run_tool_calls(self, run_id: str) -> int:
         with self._lock, self.conn:

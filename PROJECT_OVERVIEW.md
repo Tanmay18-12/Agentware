@@ -40,6 +40,10 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 - Kill a run mid-flight and require `resume --ack`.
 - Replay a recorded decision, verify hash chains, explain a run.
 - Serve a live dashboard (FastAPI + SSE + one static HTML page).
+- Inspect each policy decision and its rule IDs, review week calendar states and tracked thread
+  statuses, and monitor audit-backed autonomy metrics plus the kill-switch activity window.
+- Simulate messages from local persona presets; simulations use the configured local/mock providers
+  only, enforced by the API, and never contact a preset recipient.
 - Categorize each valid incoming message for triage counts and owner reporting.
 - Persist and run follow-up jobs: one 24-hour sender nudge, booked-meeting reminder,
   post-meeting action-item record, and 17:00 owner-time digest.
@@ -322,7 +326,8 @@ See `PROJECT_STATUS.md` for severity and reproduction. Headlines:
   and `EXDATE` for free/busy; `BYSETPOS`/`BYMONTHDAY` are unsupported and `list_events` shows the
   series once. `TZID` and `DURATION` are decoded for single events.
 - Dashboard reads the active mail/calendar providers for inbox/drafts/calendar; Outbox remains the
-  adapters' local `.eml` send mirror. The page has no browser-level test.
+  adapters' local `.eml` send mirror. Phase 8 was manually checked in a local mock browser; there is
+  no automated browser-level test.
 - Scheduled delivery and kill cancellation have been verified only with mock/local adapters.
   Real-provider delivery/abort behavior, long-running watcher behavior, and dashboard browser
   interaction remain unverified.

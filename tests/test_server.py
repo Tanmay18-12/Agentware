@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from helpers import base_prefs, make_world, materialize
@@ -71,6 +72,72 @@ def test_state_reads_the_providers_not_sandbox_files(tmp_path):
     assert [item["title"] for item in payload["calendar"]] == ["Provider event"]
     assert payload["mode"]["mail_provider"] == services.settings.mail_provider
     assert payload["mode"]["calendar_provider"] == services.settings.calendar_provider
+    assert payload["mode"]["simulation_allowed"] is True
+
+
+def test_state_exposes_sanitized_audit_threads_and_autonomy_metrics(tmp_path):
+    client, services = _client(tmp_path)
+    store = services.bus.store
+    store.start_run("run_dashboard_audit", "message-audit", "2026-01-01T00:00:00Z")
+    store.finish_run(
+        "run_dashboard_audit",
+        outcome="BOOKED",
+        ended_at="2026-01-01T00:01:00Z",
+        tool_calls=1,
+        human_interventions=0,
+    )
+    services.bus.emit(
+        "run_dashboard_audit",
+        "act",
+        "tool_call",
+        {"tool": "calendar.create_hold", "ok": True, "args": {"attendees": ["private@example.test"]}},
+    )
+    services.bus.emit(
+        "run_dashboard_audit",
+        "act",
+        "policy_decision",
+        {
+            "tool": "calendar.create_hold",
+            "verdict": "ALLOW",
+            "rule_ids": ["P3"],
+            "explanation": "arguments satisfy the calendar policy",
+        },
+    )
+    store.set_thread_state(
+        "thread-dashboard",
+        "run_dashboard_audit",
+        "awaiting_sender",
+        {
+            "subject": "Design review",
+            "sender": "dana@example.test",
+            "attendees": ["private@example.test"],
+        },
+    )
+
+    payload = client.get("/api/state").json()
+
+    assert payload["autonomy"] == {
+        "runs": 1,
+        "tool_calls": 1,
+        "human_interventions": 0,
+        "autonomous_runs": 1,
+        "human_action_free_run_pct": 100,
+    }
+    assert payload["totals"]["human_interventions"] == 0
+    [tool_call, policy_decision] = payload["audit_events"]
+    assert tool_call["payload"] == {
+        "tool": "calendar.create_hold",
+        "ok": True,
+    }
+    assert policy_decision["payload"]["rule_ids"] == ["P3"]
+    assert policy_decision["payload"]["explanation"] == "arguments satisfy the calendar policy"
+    assert len(payload["recent_event_timestamps"]) == 2
+    [thread] = payload["threads"]
+    assert thread["status"] == "awaiting_sender"
+    assert thread["payload"] == {
+        "subject": "Design review",
+        "sender": "dana@example.test",
+    }
 
 
 def test_human_approval_routes_are_removed(tmp_path):
@@ -125,6 +192,29 @@ def test_loopback_without_token_stays_open(tmp_path):
     client = TestClient(create_app(_services_with(tmp_path)))
 
     assert client.get("/api/state").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("mock_mode", False),
+        ("llm_mode", "live"),
+        ("planner_mode", "anthropic"),
+        ("mail_provider", "imap"),
+        ("calendar_provider", "caldav"),
+    ],
+)
+def test_dashboard_simulation_is_blocked_outside_local_mock_mode(tmp_path, field, value):
+    services = _services_with(tmp_path)
+    setattr(services.settings, field, value)
+    client = TestClient(create_app(services))
+
+    response = client.post("/api/inject", json={})
+
+    assert response.status_code == 403
+    assert "dashboard simulations require" in response.json()["detail"]
+    assert client.get("/api/state").json()["mode"]["simulation_allowed"] is False
+    assert services.bus.store.list_runs() == []
 
 
 def test_dashboard_inject_defers_and_sends_holding_reply_without_approval(tmp_path):

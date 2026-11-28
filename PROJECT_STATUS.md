@@ -1,7 +1,7 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Specified Phases 1–7 are implemented and tested locally; Phases 1–6,
-> the initial Phase 7 implementation, and its cancellation-coverage follow-up are committed separately.
+> Audit date: **2026-11-28**. Specified Phases 1–8 are implemented and tested locally; Phases 1–6,
+> both Phase 7 commits, and the Phase 8 dashboard commit are kept separate.
 > Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
@@ -41,7 +41,7 @@ CI lives in
 | MeetingPilot-owned event rescheduling | COMPLETE | `orchestrator.py`, `policy_gateway.py` | in-place move with ownership check, fresh conflict check, read-back and rollback; foreign events are never changed |
 | Kill switch | COMPLETE | `kill_switch.py`, `policy_gateway.py`, `orchestrator.py`, `server.py` | Sentinel/API/CLI halt, task and provider-I/O cancellation, hold/draft cleanup, report and SSE; Reader, SMTP, CalDAV, digest, and concurrent-job cancellation regressions |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
-| Dashboard (SSE, feed, triage/jobs, simulate incoming mail, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/state` exposes triage counts and sanitized job summaries; simulation label updated; browser visual check not performed |
+| Dashboard (SSE, policy feed, week calendar, threaded inbox, local personas, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | Sanitized audit rationale/rules, persisted thread statuses, audit-backed autonomy metrics, rolling event window; injection is server-gated to fully local mock mode |
 | Mock mail/calendar adapters | COMPLETE | `adapters/mock_*.py` | demo + tests |
 | Mailpit adapter | COMPLETE (verified real) | `adapters/mailpit_mail.py` | read + SMTP reply + PROPOSE confirmed against Mailpit v1.34.0 |
 | IMAP/SMTP adapter | IMPLEMENTED BUT UNVERIFIED (real server) | `adapters/imap_mail.py`, `smtp_mail.py` | fake IMAP/SMTP transport tests only |
@@ -150,12 +150,12 @@ concurrent clients this can block the event loop. Local-only today.
    its connection is closed. Such completions are reported; they cannot be undone generically.
 6. **Single-run concurrency semantics** — the orchestrator serialises stages per run; the store/bus
    are not designed for many concurrent runs in one process.
-7. **Test coverage gaps** (see §5) — real IMAP/LLM, browser-level dashboard, `RRULE` edge rules.
+7. **Test coverage gaps** (see §5) — real IMAP/LLM, automated browser tests, `RRULE` edge rules.
 8. **Docs drift** — `AGENT.md`/`SAFETY.md` line numbers and test counts predate the adapter work.
 
 ## 5. Test coverage
 
-Current: **189 tests, all passing** (specified Phase 7 full run). Coverage spans the
+Current: **200 tests, all passing** (specified Phase 8 full run). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
 real-adapter protocol stubs, deferred decisions, owner policy, dashboard API, prefiltering,
 concurrency, the 32-case Trap Pack, CalDAV recurrence, adapter regressions, IMAP cursor
@@ -164,7 +164,8 @@ paging/persistence, bounded planner/tool fallback, and multi-turn thread/resched
 Missing coverage, in priority order:
 
 - CalDAV `BYSETPOS`/`BYMONTHDAY` rules (the common shapes are covered by `tests/test_caldav_recurrence.py`).
-- Dashboard browser-level interaction and SSE disconnect behaviour; `/api/inject` error paths.
+- Automated dashboard browser/SSE-disconnect tests and simulation failure UI paths; Phase 8 was
+  manually checked in a local mock browser.
 - Real IMAP server (Dovecot/GreenMail) integration.
 - Real LLM provider request/response.
 - Kill switch abort behavior against real provider servers (mock callbacks and protocol stubs only).
@@ -437,7 +438,31 @@ tentative-hold rollback, draft removal, and dashboard/sentinel SSE broadcasts. V
 local mock transports and loopback HTTP stubs; no external provider, credential, or recipient was
 used.
 
-**Not verified:** cancellation behavior against live provider servers, dashboard browser interaction,
-or reversal of an effect already committed by a remote provider before cancellation.
+**Not verified:** cancellation behavior against live provider servers or reversal of an effect
+already committed by a remote provider before cancellation.
 
-**Next:** proceed to specified Phase 8 — dashboard overhaul — with a separate tested commit.
+## 20. Specified Phase 8 update — dashboard overhaul
+
+**Change:** the SSE dashboard now renders expandable policy-decision cards with explanations and
+rule IDs, a seven-day calendar with busy/tentative/confirmed states and visible kill-switch
+rollback IDs, persisted thread cards with status chips, local persona presets, lifetime autonomy
+aggregates, and a rolling ten-second event counter with a halted/quiet-state banner. The API exposes
+only allowlisted audit fields and selected thread fields; raw tool arguments are not sent to the UI.
+The simulation endpoint and controls are disabled unless mock mail/calendar, cassette/stub Reader,
+and no planner are configured.
+
+**Decision:** keep the dashboard as the existing static vanilla-JavaScript page and build its
+explanations and metrics from persisted audit/run state. A persona is a local synthetic message, not
+a live mailbox participant; server-side gating prevents simulated requests from reaching live
+providers.
+
+**Verified:** the full **200-test** suite, `make lint`, and the isolated seven-scenario mock demo pass.
+Dashboard API tests cover audit/thread field sanitization, lifetime autonomy aggregates, and denial
+of simulation for each non-local provider/model/planner condition. A browser session confirmed the
+week calendar, thread list, policy explanation/rules cards, local persona interaction, and mock-only
+simulation. The simulated email used only local mock mail/calendar and cassette/stub components.
+
+**Not verified:** accessibility assessment, external-browser layout differences, or any live
+provider behavior. Dashboard simulation against live providers is intentionally blocked.
+
+**Next:** proceed to specified Phase 9 — local counterparty simulator — with a separate tested commit.

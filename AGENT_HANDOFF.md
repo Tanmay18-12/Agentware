@@ -64,12 +64,14 @@ operations are surfaced in the run and handled fail-closed.
 The dashboard at `http://127.0.0.1:8000` presents:
 
 - Current mode and provider status, kill-switch state, run count, estimated time saved, and cost.
-- A ten-stage pipeline stepper and live tool/policy event feed.
+- A ten-stage pipeline stepper and live policy-decision cards with rationale and rule IDs.
 - An informational deferred-items list for owner attention; it does not approve or execute actions.
 - Today's triage counts and sanitized scheduled-job status, plus inbox, outbox, drafts, and calendar
-  inspectors.
-- Sample requests and a **Simulate incoming mail** form for local testing; live mail arrives through
-  the configured watcher.
+  inspectors; the calendar groups busy, tentative, confirmed, and rolled-back states by week.
+- Thread cards with lifecycle status and local persona presets for synthetic incoming mail. The API
+  refuses simulation unless mock mail/calendar, cassette/stub Reader, and no planner are configured;
+  live mail arrives through the configured watcher.
+- Audit-backed autonomy metrics, a human-action counter, and a rolling ten-second event window.
 - Kill and acknowledged-resume controls.
 
 The UI is a single static HTML page with vanilla JavaScript; there is no frontend build system.

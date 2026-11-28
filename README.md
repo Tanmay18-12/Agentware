@@ -18,7 +18,8 @@ LLM replays recorded model output (switch to `LLM_MODE=live` with `OPENAI_API_KE
 Real providers are opt-in and still login-free: `MAIL_PROVIDER=mailpit|imap` and
 `CALENDAR_PROVIDER=caldav` (see [below](#running-against-open-source-mail-and-calendar)).
 
-Dashboard: `make serve` → <http://127.0.0.1:8000>
+Dashboard: `make serve` → <http://127.0.0.1:8000>. It includes live policy explanations, a
+week calendar, tracked conversation threads, autonomy metrics and local-only persona simulations.
 
 To exercise the live-LLM request path without an API key or external service, run
 `uv run python scripts/smoke_live_llm.py`. It starts a local streaming stub, processes a synthetic

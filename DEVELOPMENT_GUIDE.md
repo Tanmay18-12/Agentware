@@ -183,7 +183,9 @@ uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback
 | `tests/trap_pack/test_trap_pack.py` | 32 cases → expected decision, no unregistered tool, no quarantine actions, no leaked addresses/titles; writes `trap_pack_report.json` |
 
 Missing coverage (see `PROJECT_STATUS.md`): provider `watch` loop, real IMAP server, live-provider
-scheduled delivery, real OpenAI, CalDAV `BYSETPOS`/`BYMONTHDAY` rules, browser-level dashboard interaction.
+scheduled delivery, real OpenAI, CalDAV `BYSETPOS`/`BYMONTHDAY` rules, accessibility and
+cross-browser dashboard checks. The Phase 8 dashboard was manually exercised in a local mock browser
+session; the simulation API is blocked unless all model/mail/calendar providers are local.
 
 ### Live-LLM local smoke test
 

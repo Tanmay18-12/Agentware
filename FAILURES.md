@@ -179,6 +179,23 @@
 - **Remaining risk:** these transport tests use local stubs only. Behavior against external provider
   servers and effects already committed remotely remains unverified.
 
+### 2026-11-28 — Dashboard simulations were not restricted to mock providers
+
+- **Observed:** `/api/inject` invoked the regular orchestrator without checking the active model,
+  planner, mail, or calendar configuration.
+- **Impact:** using the dashboard's synthetic persona form with live adapters could have sent
+  messages or called an external model/provider. No live request or recipient was used during this
+  work.
+- **Root cause:** simulation intent was only communicated in UI copy; the server route had no mode
+  boundary.
+- **Resolution:** the API now refuses simulations unless `MOCK_MODE=1`, Reader mode is `cassette` or
+  `stub`, `PLANNER_MODE=off`, and both mail and calendar providers are `mock`. The UI disables the
+  simulation controls when this condition is false.
+- **Verification:** five API regressions independently disable each non-local configuration; local
+  mock API and browser simulation continue to work. Full 200-test suite and mock demo pass.
+- **Remaining risk:** the gate trusts provider mode settings; custom adapters mislabeled as `mock`
+  are outside this configuration-level check.
+
 Add later issues using this template:
 
 ```text
