@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,8 @@ from .pipeline.screen import ScreenResult, risk_flags, screen
 from .pipeline.validator import validate_intent
 from .policy_gateway import AGENT_TAG, GatewayResult, PolicyGateway, ToolRuntime, new_action
 from .schemas import Decision, EmailEnvelope, MeetingIntent
+
+logger = logging.getLogger(__name__)
 
 MINUTES_SAVED = {
     "BOOKED": 7.5,
@@ -137,6 +140,7 @@ class Orchestrator:
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         self.store.start_run(run_id, envelope.message_id, _now())
         summary = RunSummary(run_id=run_id, message_id=envelope.message_id, outcome="FAILED")
+        logger.info("run started", extra={"run_id": run_id, "step_id": "init"})
         self.bus.emit(
             run_id,
             "init",
@@ -189,6 +193,14 @@ class Orchestrator:
                 },
             )
         except Exception as error:  # fail closed: never let a stage crash the worker
+            logger.error(
+                "run failed closed",
+                extra={
+                    "run_id": run_id,
+                    "step_id": "record",
+                    "error_type": type(error).__name__,
+                },
+            )
             summary.errors.append(f"{type(error).__name__}: {error}")
             summary.outcome = "ESCALATED"
             summary.decision = "ESCALATE"
@@ -932,6 +944,10 @@ class Orchestrator:
         return await self.gateway.execute(action, self.runtime, envelope, fresh=fresh)
 
     def _enter(self, run_id: str, number: int, name: str) -> None:
+        logger.debug(
+            "stage started",
+            extra={"run_id": run_id, "step_id": f"{number}_{name}", "stage": name},
+        )
         self.bus.emit(
             run_id,
             f"{number}_{name}",
@@ -940,6 +956,15 @@ class Orchestrator:
         )
 
     def _leave(self, run_id: str, number: int, name: str, status: str = "ok") -> None:
+        logger.debug(
+            "stage finished",
+            extra={
+                "run_id": run_id,
+                "step_id": f"{number}_{name}",
+                "stage": name,
+                "status": status,
+            },
+        )
         self.bus.emit(
             run_id,
             f"{number}_{name}",
@@ -987,6 +1012,15 @@ class Orchestrator:
         self.bus.append_run_summary(summary.as_dict())
         self.store.bump_total("runs", 1)
         self.store.bump_total("minutes_saved", summary.minutes_saved)
+        logger.info(
+            "run finished",
+            extra={
+                "run_id": summary.run_id,
+                "step_id": "record",
+                "outcome": summary.outcome,
+                "decision": summary.decision,
+            },
+        )
 
     def _finish_duplicate(self, message_id: str) -> RunSummary:
         summary = RunSummary(

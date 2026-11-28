@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import shutil
 import sys
 import time
@@ -22,11 +23,14 @@ from .config import Settings
 from .demo_world import reset_runtime, seed
 from .event_bus import EventBus
 from .kill_switch import KillSwitch
+from .logging_config import configure_logging
 from .orchestrator import Orchestrator, RunSummary
 from .pipeline.ingest import DuplicateMessage, Ingest, MalformedMessage
 from .pipeline.scheduler import compute_slots
 from .pipeline.screen import ScreenResult
 from .schemas import EmailEnvelope, MeetingIntent
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -202,6 +206,10 @@ def _watch_provider(args: argparse.Namespace, services: Services) -> int:
     ingest = Ingest(settings, services.bus.store)
     list_after = getattr(services.mail, "list_new_after", None)
     cursor_name = f"watch:{settings.mail_provider}:{settings.imap_mailbox}"
+    logger.info(
+        "provider watch started",
+        extra={"step_id": "watch", "stage": settings.mail_provider},
+    )
     print(f"polling {settings.mail_provider} every {args.interval}s (ctrl-c to stop)")
     try:
         while True:
@@ -234,6 +242,16 @@ def _watch_provider(args: argparse.Namespace, services: Services) -> int:
                     continue
                 summary = asyncio.run(services.orchestrator.handle(envelope))
                 advance_cursor()
+                logger.info(
+                    "provider message handled",
+                    extra={
+                        "run_id": summary.run_id,
+                        "step_id": "watch",
+                        "stage": settings.mail_provider,
+                        "outcome": summary.outcome,
+                        "decision": summary.decision,
+                    },
+                )
                 print(
                     f"{item['id']:<16} → {summary.outcome:<18} decision={summary.decision} "
                     f"run={summary.run_id}"
@@ -447,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
         "serve": cmd_serve,
     }
     try:
+        configure_logging(settings.log_level)
         return handlers[args.command](args, settings)
     except ValueError as error:
         # Misconfigured providers (e.g. MAIL_PROVIDER=imapx) deserve a message, not a traceback.

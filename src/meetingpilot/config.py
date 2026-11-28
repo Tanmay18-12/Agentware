@@ -174,6 +174,7 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8000
     dashboard_token: str = ""
+    log_level: str = "INFO"
     mail_provider: str = "mock"
     calendar_provider: str = "mock"
     # IMAP / SMTP (mail_provider=imap)
@@ -231,6 +232,7 @@ class Settings:
             host=str(merged.get("HOST", "127.0.0.1")),
             port=int(merged.get("PORT", "8000")),
             dashboard_token=str(merged.get("DASHBOARD_TOKEN", "")).strip(),
+            log_level=str(merged.get("LOG_LEVEL", "INFO")).strip().upper(),
             mail_provider=str(merged.get("MAIL_PROVIDER", "mock")).strip().lower(),
             calendar_provider=str(merged.get("CALENDAR_PROVIDER", "mock")).strip().lower(),
             imap_host=str(merged.get("IMAP_HOST", "127.0.0.1")),

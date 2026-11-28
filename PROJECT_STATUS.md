@@ -134,8 +134,7 @@ concurrent clients this can block the event loop. Local-only today.
    `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`EXDATE` now expand; `BYSETPOS`/`BYMONTHDAY` are still ignored.
 2. **Two adapters duplicate local-fallback behaviour** (`MailpitMail` delegates drafts/labels/
    follow-ups to `MockMail`); acceptable but worth documenting as intentional.
-3. **No structured logging** — diagnosis relies on JSONL traces and stdout; operators get no log
-   levels or request IDs.
+3. *(Done 2026-11-28: structured JSON application logs include run/step IDs and outcome metadata; raw mail/provider payloads are not logged. The JSONL audit remains authoritative.)*
 4. **No migrations** — `StateStore._migrate` only does `CREATE TABLE IF NOT EXISTS`; schema changes
    require deleting `sandbox/meetingpilot.db`.
 5. **In-process-only kill switch** — the `.kill` file covers cross-process triggering, but there is no
@@ -147,7 +146,7 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **135 tests, all passing** (full run after the Phase 2 cursor change). Coverage spans the
+Current: **137 tests, all passing** (full run after the Phase 3 logging change). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
 real-adapter protocol stubs, approvals, dashboard API, prefiltering, concurrency, the 32-case Trap
 Pack, CalDAV recurrence, adapter regressions, and IMAP cursor paging/persistence.
@@ -197,7 +196,7 @@ both with regression tests.)*
 
 ### Priority 3 — quality
 
-3. Structured logging with run/step IDs; keep JSONL as the audit source of truth.
+3. *(Done 2026-11-28: structured JSON logging with run/step IDs; JSONL remains the audit source of truth.)*
 4. *(Done 2026-11-28: atomic event sequence allocation — BUG-09.)* Optional connection/HTTP
    pooling (BUG-10) remains.
 5. *(Done 2026-11-28: IMAP `watch` pages by UID/UIDVALIDITY and stores the last handled UID in SQLite; Mailpit still uses latest-message polling.)* Extend stable cursors to other providers if their APIs support them.
@@ -267,3 +266,17 @@ polling because its current adapter does not expose a stable incremental cursor.
 
 **Verified:** focused IMAP adapter tests cover paging, empty pages, UIDVALIDITY reset, and SQLite
 cursor persistence. Real Dovecot/GreenMail watch-loop behavior remains unverified.
+
+## 12. Phase 3 update — structured operational logging
+
+**Change:** CLI startup configures JSON logs using `LOG_LEVEL`; run start, stage boundaries, run
+completion, fail-closed exceptions, and provider-watch outcomes include run/step context. The
+formatter emits only approved metadata fields and messages; it never serializes arbitrary log-record
+extras or email/provider payloads.
+
+**Decision:** keep structured logs for operational diagnosis only. Hash-chained JSONL events remain
+the durable audit/replay record; this change adds no new log files or dependency.
+
+**Verified:** formatter schema/privacy tests and invalid-level validation; `make test` (**137
+passed**), `make lint`, and the local live smoke. The smoke used a loopback model stub and mock
+providers; no credentials or real providers were used.

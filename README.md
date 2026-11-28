@@ -45,6 +45,9 @@ every step ──► EVENT BUS ──┬─► hash-chained JSONL audit (traces/
                            └─► live dashboard over SSE + cost meter
 ```
 
+Application diagnostics are structured JSON logs with run/step context; audit and replay continue to
+use the hash-chained JSONL event traces.
+
 - **LLM proposes, code disposes.** The only model that sees raw email text has zero tools and must
   return schema-valid JSON. Dates, slots and side effects are computed in Python.
 - **One choke point.** `Orchestrator` never imports a provider. Every side effect is an

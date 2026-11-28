@@ -64,7 +64,8 @@ payload, cost_usd, prev_hash, hash`, where `hash = sha256(prev_hash + canonical(
 arguments are redacted (message bodies replaced by their length) before they are written. Commands:
 `meetingpilot explain RUN_ID` (timeline), `replay RUN_ID` (re-runs the decision from the recorded
 envelope, intent, free/busy snapshot and screen result, and asserts the same decision),
-`verify-chain` (recomputes every hash and the index chain).
+`verify-chain` (recomputes every hash and the index chain). Structured JSON application logs provide
+operational run/step context but are separate from, and do not replace, the audit source of truth.
 
 **Tests.** `test_replay_and_audit.py::test_chain_verifies_then_detects_tampering` flips one field in
 one JSONL line and asserts `verify-chain` fails with a hash mismatch.

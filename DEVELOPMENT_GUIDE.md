@@ -45,6 +45,7 @@ project is configured for uv + hatchling and `pytest` relies on `pythonpath = ["
 | `MOCK_MODE` | `1` | skips the P4 production domain allowlist; keep on for sandboxes |
 | `LLM_MODE` | `cassette` | `cassette` \| `stub` \| `live` |
 | `DRY_RUN` | `0` | P8: log the verdict, perform no effect |
+| `LOG_LEVEL` | `INFO` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` \| `CRITICAL`; structured JSON app logs to stderr |
 | `OWNER_EMAIL`, `OWNER_NAME` | from `prefs.yaml` | identity used by adapters |
 | `SANDBOX_DIR`, `TRACES_DIR`, `DATABASE_PATH`, `CONFIG_PATH` | `sandbox`, `traces`, … | paths |
 | `HOST`, `PORT` | `127.0.0.1`, `8000` | dashboard bind (`PORT=0` falls back to 8000) |
@@ -60,6 +61,9 @@ project is configured for uv + hatchling and `pytest` relies on `pythonpath = ["
 
 `.env` is gitignored. Never commit a real key. `LLM_MODE=live` without `OPENAI_API_KEY` fails the
 run closed (`ReaderUnavailable` → ESCALATE).
+
+Application logs include run/step IDs and outcome metadata, but not email bodies, credentials, or
+provider payloads. The hash-chained JSONL trace remains the source of truth for audit and replay.
 
 ## 4. Running the project
 
