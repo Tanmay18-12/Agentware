@@ -27,6 +27,7 @@ from .pipeline.reader_llm import ReaderLLM, ReaderUnavailable
 from .pipeline.scheduler import SlotCandidate, compute_slots
 from .pipeline.screen import ScreenResult, risk_flags, screen
 from .pipeline.validator import validate_intent
+from .planner import BoundedPlanner
 from .policy_gateway import AGENT_TAG, GatewayResult, PolicyGateway, ToolRuntime, new_action
 from .schemas import Decision, EmailEnvelope, MeetingIntent
 
@@ -124,6 +125,7 @@ class Orchestrator:
             prefs=self.prefs,
             settings=settings,
         )
+        self.planner = BoundedPlanner(settings, self.gateway, self.runtime, self.kill)
         self._contexts: dict[str, dict[str, Any]] = {}
 
     # ==================================================================
@@ -407,6 +409,50 @@ class Orchestrator:
         # ---- 7 decide ------------------------------------------------
         self._enter(run_id, 7, "decide")
         decision = self._decide(envelope, intent, slots, screening)
+
+        def reserve_planner_cost(amount_usd: float) -> None:
+            summary.cost_usd += amount_usd
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            self.store.bump_total(f"cost:{today}", amount_usd)
+
+        planner_result = await self.planner.refine(
+            run_id,
+            envelope,
+            intent,
+            decision,
+            reserve_cost=reserve_planner_cost,
+            current_cost_usd=summary.cost_usd,
+        )
+        if planner_result.fallback_reason:
+            logger.warning(
+                "bounded planner fell back to the fixed decision",
+                extra={
+                    "run_id": run_id,
+                    "step_id": "7_decide",
+                    "fallback_reason": planner_result.fallback_reason,
+                },
+            )
+            self.bus.emit(
+                run_id,
+                "decide",
+                "planner_fallback",
+                {
+                    "reason": planner_result.fallback_reason,
+                    "reserved_cost_usd": planner_result.reserved_cost_usd,
+                },
+            )
+        if planner_result.decision is not None:
+            decision = planner_result.decision
+            self.bus.emit(
+                run_id,
+                "decide",
+                "planner_decision",
+                {
+                    "kind": decision.kind,
+                    "reasons": decision.reasons,
+                    "reserved_cost_usd": planner_result.reserved_cost_usd,
+                },
+            )
         self._record_decision(run_id, summary, decision)
         summary.slots = [slot.model_dump(mode="json") for slot in decision.slots]
         self._leave(run_id, 7, "decide", decision.kind.lower())

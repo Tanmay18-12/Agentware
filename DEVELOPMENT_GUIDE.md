@@ -50,6 +50,8 @@ Use `auto_booking_enabled: false` to propose slots without confirming a calendar
 | `LLM_MODE` | `cassette` | `cassette` \| `stub` \| `live` |
 | `DRY_RUN` | `0` | P8: log the verdict, perform no effect |
 | `LOG_LEVEL` | `INFO` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` \| `CRITICAL`; structured JSON app logs to stderr |
+| `PLANNER_MODE`, `PLANNER_TIMEOUT_S` | `off`, `8` | `off` \| `anthropic`; timeout is capped at 20 seconds |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | unset, `https://api.anthropic.com/v1` | used only when `PLANNER_MODE=anthropic`; external calls are disabled by default |
 | `OWNER_EMAIL`, `OWNER_NAME` | from `prefs.yaml` | identity used by adapters |
 | `SANDBOX_DIR`, `TRACES_DIR`, `DATABASE_PATH`, `CONFIG_PATH`, `OWNER_POLICY_PATH` | `sandbox`, `traces`, `config/prefs.yaml`, `config/owner_policy.yaml` | runtime and validated owner-policy paths |
 | `HOST`, `PORT` | `127.0.0.1`, `8000` | dashboard bind (`PORT=0` falls back to 8000) |
@@ -169,6 +171,7 @@ uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback
 | `tests/test_real_adapters.py` | IMAP (fake transport), CalDAV + Mailpit (real loopback HTTP), iCalendar `TZID`/`DURATION`/folded lines, gateway/fault-injection, provider selection |
 | `tests/test_deferred_decisions.py` | high-risk requests defer, send a safe holding reply where policy allows, and never emit approval steps |
 | `tests/test_owner_policy.py` | strict owner-policy YAML validation, booking/defer limits, gateway enforcement, and holding-reply preference |
+| `tests/test_planner.py` | bounded Anthropic tool protocol via in-process mock transport, gateway-only free/busy, downgrade validation, fallback, and cost cap |
 | `tests/test_server.py` | provider-backed `/api/state`; token auth and non-loopback lockdown; removed approval routes; inject → defer → outbox/digest update |
 | `tests/test_prefilter.py` | sender rate limit: dropped mail does not extend its own block window |
 | `tests/test_caldav_recurrence.py` | `RRULE`/`EXDATE` expansion: COUNT, INTERVAL, UNTIL, BYDAY, monthly clamping, TZID series, free/busy window filtering |

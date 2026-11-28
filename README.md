@@ -58,6 +58,11 @@ use the hash-chained JSONL event traces.
   sets booking domains, sender deferrals, attendee/duration limits, and whether a holding reply may
   be sent. Disabling auto-booking still allows safe proposals, but never a calendar confirmation.
   Policy limits are checked both during decisions and at the policy gateway.
+- **Optional bounded planner.** `PLANNER_MODE=anthropic` enables a small Anthropic planner that can
+  query only the exact candidate interval through the policy gateway and choose only the fixed
+  decision or a safer downgrade. It is off by default; failures use the deterministic pipeline.
+  Planner requests send candidate times and duration, not raw email text. The provider path is
+  tested only with a local mock transport, not a real Anthropic account.
 - **Kill switch everywhere.** Checked before every LLM call, every tool call, and between retries.
 - **Resumable IMAP polling.** `watch` checkpoints UID and UIDVALIDITY in the local state database,
   processes bounded pages, and advances only after each message has been handled or explicitly

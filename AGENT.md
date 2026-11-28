@@ -29,7 +29,7 @@ side effect.
 | 4 | Reader LLM | zero tools | `MeetingIntent` JSON | bounded transient retries; invalid JSON after one repair → DEFER |
 | 5 | Validate | code | bounds, future dates, DST gaps, attendee cap | hard fail → CLARIFY |
 | 6 | Schedule | code | ranked `SlotCandidate`s from free/busy + prefs | provider error after retries → DEFER |
-| 7 | Decide | code | BOOK / PROPOSE / CLARIFY / DEFER / FILE / QUARANTINE | default DEFER |
+| 7 | Decide | code; optional bounded planner | BOOK / PROPOSE / CLARIFY / DEFER / FILE / QUARANTINE | fixed decision on planner failure |
 | 8 | Act | code via gateway | hold → re-check → confirm, reply, label, follow-up | block → safer action or deferred digest item |
 | 9 | Verify | code | read back event, confirm no overlap, compensate if wrong | mismatch → cancel own event + alert |
 | 10 | Record | code | run summary, minutes saved, cost, `human_interventions = 0` | n/a |
@@ -66,7 +66,14 @@ side effect.
 `payments.charge`, `shell.exec`. Calling one emits a `policy_violation` event and returns `BLOCK (P2, P10)`.
 
 Stage scoping is enforced too: `reader_llm`, `screen`, `prefilter`, `validate` and `record` have
-**no** tools; `schedule` has only `calendar.freebusy`.
+**no** tools; `schedule` and the optional `plan` scope have only `calendar.freebusy`.
+
+The Anthropic planner is off by default. When explicitly enabled it receives only candidate times,
+duration, and the deterministic action; it has one exact-interval `calendar.freebusy` tool call
+through `PolicyGateway` and may only retain or lower the deterministic action. It cannot create
+slots or invoke side effects. One tool request plus one final request are allowed, with a bounded
+timeout/token count and a `$0.01` per-run cost reservation. Missing credentials, provider errors,
+invalid output, budget exhaustion, or out-of-range tool arguments fall back to the fixed pipeline.
 
 ## Policy rules
 

@@ -13,7 +13,8 @@ bonuses, a 32-case Trap Pack, and opt-in real providers (Mailpit verified, CalDA
 tested against a fake). It is **not** production software (single process, SQLite, no per-user
 authentication/TLS, single owner).
 
-Repository state: `remove-internal-planning-docs`, one local Phase 1 commit ahead of `origin/main`.
+Repository state: branch `remove-internal-planning-docs` tracks `origin/main`; phase work and
+roadmap improvements are kept in separate local commits.
 CI lives in
 `.github/workflows/test.yml` (pytest on Python 3.11 and 3.13).
 
@@ -33,6 +34,7 @@ CI lives in
 | Post-commit verification/compensation | IMPLEMENTED, indirect coverage | `orchestrator.py:768` | no dedicated test for COMPENSATED |
 | Deferred owner-attention items; no approval queue or endpoints | COMPLETE | `orchestrator.py`, `server.py`, `event_bus.py` | durable digest state; full suite covers deferral and removed routes |
 | Strict owner policy | COMPLETE | `config.py`, `config/owner_policy.yaml`, `policy_gateway.py` | startup validation, decision-layer fallback, and P5 boundary tests |
+| Bounded planner with deterministic fallback | COMPLETE | `planner.py`, `orchestrator.py`, `policy_gateway.py` | optional Anthropic protocol, one read-only tool, strict action downgrade, cost/timeout limits |
 | Kill switch | COMPLETE | `kill_switch.py` | 4 tests incl. latency <1 s |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
 | Dashboard (SSE, feed, deferred items, inject, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/*` and `/events` require configured token; non-loopback bind fails closed without one; deferred-state API covered in full suite |
@@ -148,11 +150,11 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **153 tests, all passing** (specified Phase 3 full run). Coverage spans the
+Current: **163 tests, all passing** (specified Phase 4 full run). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
 real-adapter protocol stubs, deferred decisions, owner policy, dashboard API, prefiltering,
-concurrency, the 32-case Trap Pack, CalDAV recurrence, adapter regressions, and IMAP cursor
-paging/persistence.
+concurrency, the 32-case Trap Pack, CalDAV recurrence, adapter regressions, IMAP cursor
+paging/persistence, and bounded planner/tool fallback.
 
 Missing coverage, in priority order:
 
@@ -328,5 +330,25 @@ pass the existing allowed/blocked-domain check). VIP senders from `prefs.yaml` r
 `make lint`, isolated offline demo, and local live-Reader smoke test passed. Demo run chains and index
 verified; no external model or provider was contacted.
 
-**Next:** proceed to specified Phase 4 — bounded planner with fixed-pipeline fallback — in a separate
-phase commit after local verification.
+## 16. Specified Phase 4 update — bounded planner
+
+**Change:** added an optional Anthropic Messages API planner, disabled by default. It receives
+candidate times and duration only, must query one exact candidate interval using the registered
+`calendar.freebusy` tool through `PolicyGateway`, and can retain or downgrade the deterministic
+decision only. Out-of-bounds tools, invalid output, provider errors, missing credentials, and budget
+limits fall back to the fixed pipeline. The call is bounded to one tool and two model requests,
+128 output tokens per request, a configured timeout (≤20 seconds), and a `$0.01` cost reservation.
+
+**Decision:** keep all existing deterministic stages authoritative. The planner cannot invent slots
+or execute side effects; even a `BOOK` decision proceeds through the existing P5 gateway and
+two-phase booking checks. Planner inputs exclude raw email, sender addresses, and event titles.
+
+**Verified:** planner protocol/fallback tests use `httpx.MockTransport` only; no Anthropic key or
+external service was used. Full **163-test** suite, `make lint`, and isolated offline demo passed;
+all seven demo runs and the trace index verified.
+
+**Not verified:** compatibility, latency, pricing, and actual tool-use behavior against Anthropic's
+hosted API. The `$0.01` amount is a preflight reservation, not provider-reported billing.
+
+**Next:** proceed to specified Phase 5 — triggers and digest — in a separate phase commit after
+local verification.

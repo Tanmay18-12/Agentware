@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import yaml
 
@@ -240,6 +241,10 @@ class Settings:
     port: int = 8000
     dashboard_token: str = ""
     log_level: str = "INFO"
+    planner_mode: str = "off"
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    planner_timeout_s: float = 8.0
     mail_provider: str = "mock"
     calendar_provider: str = "mock"
     # IMAP / SMTP (mail_provider=imap)
@@ -303,6 +308,12 @@ class Settings:
             port=int(merged.get("PORT", "8000")),
             dashboard_token=str(merged.get("DASHBOARD_TOKEN", "")).strip(),
             log_level=str(merged.get("LOG_LEVEL", "INFO")).strip().upper(),
+            planner_mode=str(merged.get("PLANNER_MODE", "off")).strip().lower(),
+            anthropic_api_key=str(merged.get("ANTHROPIC_API_KEY", "")).strip(),
+            anthropic_base_url=str(
+                merged.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
+            ).rstrip("/"),
+            planner_timeout_s=float(merged.get("PLANNER_TIMEOUT_S", "8")),
             mail_provider=str(merged.get("MAIL_PROVIDER", "mock")).strip().lower(),
             calendar_provider=str(merged.get("CALENDAR_PROVIDER", "mock")).strip().lower(),
             imap_host=str(merged.get("IMAP_HOST", "127.0.0.1")),
@@ -335,6 +346,13 @@ class Settings:
         )
         for key, value in overrides.items():
             setattr(settings, key, value)
+        if settings.planner_mode not in {"off", "anthropic"}:
+            raise ValueError("PLANNER_MODE must be 'off' or 'anthropic'")
+        if not 0 < settings.planner_timeout_s <= 20:
+            raise ValueError("PLANNER_TIMEOUT_S must be greater than 0 and at most 20")
+        planner_url = urlparse(settings.anthropic_base_url)
+        if planner_url.scheme not in {"http", "https"} or not planner_url.netloc:
+            raise ValueError("ANTHROPIC_BASE_URL must be an absolute HTTP(S) URL")
         return settings
 
     # ---- paths -------------------------------------------------------

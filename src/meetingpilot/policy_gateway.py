@@ -51,7 +51,9 @@ class ToolSpec:
 REGISTRY: dict[str, ToolSpec] = {
     "mail.list_new": ToolSpec("mail.list_new", "READ", MailListNewArgs, ("act", "ingest")),
     "mail.read": ToolSpec("mail.read", "READ", MailReadArgs, ("act", "ingest")),
-    "calendar.freebusy": ToolSpec("calendar.freebusy", "READ", FreeBusyArgs, ("schedule", "act", "verify")),
+    "calendar.freebusy": ToolSpec(
+        "calendar.freebusy", "READ", FreeBusyArgs, ("schedule", "plan", "act", "verify")
+    ),
     "calendar.get_own_event": ToolSpec(
         "calendar.get_own_event", "READ", GetOwnEventArgs, ("act", "verify")
     ),
@@ -92,6 +94,7 @@ STAGE_TOOLS: dict[str, tuple[str, ...]] = {
     "reader_llm": (),
     "validate": (),
     "schedule": ("calendar.freebusy",),
+    "plan": ("calendar.freebusy",),
     "act": tuple(REGISTRY),
     "verify": ("calendar.get_own_event", "calendar.cancel_own_hold", "calendar.freebusy"),
     "record": (),

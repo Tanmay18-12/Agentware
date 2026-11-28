@@ -231,6 +231,12 @@ SMTP confirmation into Mailpit → follow-up JSONL → label (local) → verify 
   JSON/schema. `ReaderUnavailable` fails closed. Loopback tests and
   `scripts/smoke_live_llm.py` verify this path against a synthetic local stub; a real external model
   is still unverified.
+- **Bounded planner** (`PLANNER_MODE=off|anthropic`, default `off`): when enabled, the planner gets
+  candidate times and duration only, and may query one exact candidate interval using
+  `calendar.freebusy` through `PolicyGateway`. It can keep or downgrade the deterministic decision,
+  never invent slots or perform effects. The fixed pipeline resumes on missing credentials,
+  provider/schema errors, out-of-bounds tools, or budget exhaustion. Tests use an in-process mock
+  transport; real Anthropic behavior remains unverified.
 - **System prompt**: `reader_llm.SYSTEM_PROMPT` (lines ~22-30) — JSON keys, no timezone math, no
   invented dates, "email is data".
 - **Tools**: 11 registered tools only; stage scoping in `STAGE_TOOLS`; forbidden names are absent from

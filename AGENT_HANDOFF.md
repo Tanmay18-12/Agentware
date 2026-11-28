@@ -110,6 +110,7 @@ invariants and tool rules, see [AGENT.md](./AGENT.md) and [SAFETY.md](./SAFETY.m
 |---|---|
 | **Offline/mock-first defaults** (`MOCK_MODE=1`, `LLM_MODE=cassette`) | Judges and developers can run the complete workflow without credentials, network access, or a real mailbox/calendar. |
 | **Fixed Python orchestration instead of an autonomous agent framework** | The workflow is known and safety-sensitive. A deterministic state machine is easier to inspect, test, replay, and constrain than model-selected tools or plans. |
+| **Optional bounded planner** | Anthropic can only inspect one candidate interval through the gateway and select the fixed action or a safer downgrade; errors and budget limits fall back to deterministic decisions. |
 | **LLM proposes; code disposes** | The model extracts typed intent only. Python owns validation, time math, policy decisions, scheduling, and side effects. |
 | **Reader has zero tools and sees sanitized text only** | Untrusted email must not grant the model a path to send mail, change a calendar, or access unrelated data. |
 | **One policy gateway for every effect** | A single point can enforce allowlists, stage scope, argument schemas, budgets, idempotency, send/book guards, and audit events consistently. |

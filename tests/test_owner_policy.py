@@ -69,6 +69,26 @@ def test_settings_fails_startup_when_owner_policy_is_missing(tmp_path, monkeypat
         Settings.from_env(root=tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("PLANNER_MODE", "unbounded", "PLANNER_MODE"),
+        ("PLANNER_TIMEOUT_S", "21", "PLANNER_TIMEOUT_S"),
+        ("ANTHROPIC_BASE_URL", "ftp://planner.invalid", "ANTHROPIC_BASE_URL"),
+    ],
+)
+def test_settings_rejects_invalid_planner_configuration(
+    tmp_path, monkeypatch, name, value, message
+):
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text("version: 1\n", encoding="utf-8")
+    monkeypatch.setenv("OWNER_POLICY_PATH", str(policy_path))
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match=message):
+        Settings.from_env(root=tmp_path)
+
+
 def test_auto_booking_policy_proposes_without_creating_a_hold(tmp_path):
     world = make_world(
         tmp_path,
