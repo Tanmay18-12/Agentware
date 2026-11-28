@@ -54,6 +54,10 @@ use the hash-chained JSONL event traces.
   `ActionRequest` evaluated by `PolicyGateway.execute()`.
 - **Fail closed, autonomously.** Uncertain or blocked work uses a lower-risk action or is recorded
   as `DEFERRED`; suspicious messages are quarantined. No approval clicks occur during a run.
+- **Owner-controlled autonomy.** `config/owner_policy.yaml` is strictly validated at startup and
+  sets booking domains, sender deferrals, attendee/duration limits, and whether a holding reply may
+  be sent. Disabling auto-booking still allows safe proposals, but never a calendar confirmation.
+  Policy limits are checked both during decisions and at the policy gateway.
 - **Kill switch everywhere.** Checked before every LLM call, every tool call, and between retries.
 - **Resumable IMAP polling.** `watch` checkpoints UID and UIDVALIDITY in the local state database,
   processes bounded pages, and advances only after each message has been handled or explicitly

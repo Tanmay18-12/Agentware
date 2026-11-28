@@ -118,6 +118,7 @@ invariants and tool rules, see [AGENT.md](./AGENT.md) and [SAFETY.md](./SAFETY.m
 | **No destructive tools** | Delete, forward, edit-others, payment, filesystem-delete, and shell-execution operations are not registered capabilities. |
 | **Two-phase booking plus verification** | Place an agent-owned tentative hold, re-check availability, confirm, then read the result back. If verification fails, compensate by cancelling only the agent’s own event. |
 | **Autonomous decision ladder** | Preserve safe automation while routing unresolved, risky, or blocked work to a durable owner-attention digest item; never retry the same policy-blocked action unchanged. |
+| **Validated owner policy** | Let the owner bound automatic booking by sender domains, sender exceptions, attendee count, duration, and holding-reply preference; enforce limits again at P5. |
 | **Cassette replay and hash-chained traces** | Offline runs are reproducible; operators can inspect decisions and detect audit-file tampering. |
 | **Stream live model output with bounded transport retries** | Avoid buffering full provider responses before parsing while keeping transient failures bounded; schema repair remains a distinct, single follow-up request. |
 | **Small stack and static dashboard** | Python, SQLite, JSONL, FastAPI/SSE, and one HTML page keep setup and judging friction low. |
@@ -177,6 +178,9 @@ uv sync --extra dev
 
 No `.env` file or API key is required for the default offline workflow. If local configuration is
 desired, start from `.env.example`; do not commit real secrets.
+
+Owner-controlled autonomy is configured in `config/owner_policy.yaml`. Unknown fields and invalid
+values fail startup rather than silently reverting to defaults.
 
 ### Run the complete offline demonstration
 

@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from meetingpilot.adapters.mock_calendar import MockCalendar  # noqa: E402
 from meetingpilot.adapters.mock_mail import MockMail  # noqa: E402
-from meetingpilot.config import Prefs, Settings, load_prefs  # noqa: E402
+from meetingpilot.config import OwnerPolicy, Prefs, Settings, load_prefs  # noqa: E402
 from meetingpilot.event_bus import EventBus  # noqa: E402
 from meetingpilot.kill_switch import KillSwitch  # noqa: E402
 from meetingpilot.orchestrator import Orchestrator  # noqa: E402
@@ -51,6 +51,7 @@ def make_world(
     llm_mode: str = "stub",
     prefs: Prefs | None = None,
     busy: list[tuple[str, str]] | None = None,
+    owner_policy: OwnerPolicy | None = None,
 ) -> World:
     prefs = prefs or base_prefs()
     settings = Settings(
@@ -63,6 +64,7 @@ def make_world(
         database_path=tmp_path / "sandbox" / "meetingpilot.db",
         config_path=REPO_ROOT / "config" / "prefs.yaml",
         prefs=prefs,
+        owner_policy=owner_policy or OwnerPolicy(),
     )
     settings.ensure_dirs()
     bus = EventBus(settings)

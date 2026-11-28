@@ -62,6 +62,7 @@ committed). No JavaScript build step; the dashboard is one HTML file with vanill
 |---|---|---|---|
 | Python 3.14 | Implementation language | `src/meetingpilot/**` | Async stdlib + strong typing; no Node toolchain needed |
 | Pydantic 2.14.4 | Strict schemas (`extra='forbid'`) | `schemas.py` | Schema-validated LLM output is the core safety property |
+| Pydantic owner policy | Strict versioned owner rules | `config.py`, `config/owner_policy.yaml` | Invalid or unknown policy values fail startup |
 | FastAPI 0.165.0 | Dashboard API + SSE | `server.py` | Tiny surface, native async streaming |
 | Uvicorn 0.54.0 | ASGI server | `cli.py:cmd_serve` | Standard FastAPI server |
 | Starlette 1.10.0 | Transitive of FastAPI | via FastAPI | — |
@@ -98,6 +99,7 @@ No project import is missing from `pyproject.toml`. No version conflict was repo
 ├── Makefile                  # setup / seed / demo / test / serve / infra
 ├── .env.example              # every supported env var (mock defaults + real providers)
 ├── config/prefs.yaml         # owner, hours, buffers, protected blocks, sender policy, budgets
+├── config/owner_policy.yaml  # strict booking domains, defer rules and autonomous-action limits
 ├── docker-compose.yml        # Mailpit + Radicale for the real adapters
 ├── deploy/radicale/config    # Radicale auth=none, owner_only rights
 ├── scripts/
@@ -207,7 +209,7 @@ Stages (`orchestrator.py:210-380`):
 | 4 | reader | `pipeline/reader_llm.py` | streamed live OpenAI-compatible call or cassette or rule-based stub; bounded transient retries; one JSON/schema repair attempt; failure ⇒ DEFER |
 | 5 | validate | `pipeline/validator.py` | duration 10–180, attendee cap (soft), past/horizon, DST gap/ambiguity, ambiguity list; hard fail ⇒ CLARIFY |
 | 6 | schedule | `pipeline/scheduler.py` | parse phrases, build work/buffer/lunch/deep-work intervals, 15-min grid, score, max 3; exact window fully booked ⇒ fallback to next 5 working days |
-| 7 | decide | `orchestrator.py` | spoof/QUARANTINE → FILE/CANCEL/reschedule/slot-selection → hard risks → ambiguity CLARIFY → soft risks → exact-slot BOOK/PROPOSE → BOOK; uncovered risk ⇒ DEFER |
+| 7 | decide | `orchestrator.py` | spoof/QUARANTINE → FILE/CANCEL/reschedule/slot-selection → owner-policy/hard risks → ambiguity CLARIFY → soft risks → exact-slot BOOK/PROPOSE → BOOK; uncovered risk ⇒ DEFER |
 | 8 | act | `orchestrator.py` | hold → fresh free/busy re-check → confirm → compose → guarded send → follow-up → label; a hard block chooses a safer action or records a deferred item |
 | 9 | verify | `orchestrator.py:768` | re-read event, check status/start/agent tag, re-check overlap, cancel-own + `COMPENSATED` on mismatch |
 | 10 | record | `orchestrator.py:943` | `run_summary`, minutes saved, tool calls, cost, `human_interventions=0`, index chain |
@@ -266,6 +268,11 @@ created_at). Audit: `traces/<run_id>.jsonl` + `<run_id>.context.json` + `traces/
 **Documented** (plan/README/AGENT/SAFETY): mock-first offline; single gateway; strict schemas; kill
 switch; hash-chained audit; no destructive tools; defer cancellations/reschedules of foreign
 events; 15-minute grid; cassette replay.
+
+**Owner policy:** `config/owner_policy.yaml` is strict, versioned YAML. The owner can disable
+automatic booking, restrict sender/attendee domains, set attendee and duration ceilings, require
+specific senders to defer, and disable holding replies. The decision layer selects deferral, while
+P5 repeats booking checks at the gateway boundary.
 
 **Inferred from code** (rationale not written down at the time):
 

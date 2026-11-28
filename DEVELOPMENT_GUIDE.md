@@ -1,6 +1,6 @@
 # MeetingPilot — Development Guide
 
-> Practical handbook for running, testing and debugging the project. Audit date: **2026-11-27**.
+> Practical handbook for running, testing and debugging the project. Audit date: **2026-11-28**.
 > See [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) for architecture and
 > [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for known issues.
 
@@ -37,8 +37,12 @@ project is configured for uv + hatchling and `pytest` relies on `pythonpath = ["
 
 ## 3. Environment variables
 
-`Settings.from_env()` (`config.py:196-270`) reads `.env` first, then real environment variables
+`Settings.from_env()` reads `.env` first, then real environment variables
 (environment wins). All variables are optional.
+
+`config/owner_policy.yaml` is required at the configured path and strictly validated on startup.
+Unknown keys, invalid domains/addresses, invalid limits, or a missing file stop startup explicitly.
+Use `auto_booking_enabled: false` to propose slots without confirming a calendar booking.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -47,7 +51,7 @@ project is configured for uv + hatchling and `pytest` relies on `pythonpath = ["
 | `DRY_RUN` | `0` | P8: log the verdict, perform no effect |
 | `LOG_LEVEL` | `INFO` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` \| `CRITICAL`; structured JSON app logs to stderr |
 | `OWNER_EMAIL`, `OWNER_NAME` | from `prefs.yaml` | identity used by adapters |
-| `SANDBOX_DIR`, `TRACES_DIR`, `DATABASE_PATH`, `CONFIG_PATH` | `sandbox`, `traces`, … | paths |
+| `SANDBOX_DIR`, `TRACES_DIR`, `DATABASE_PATH`, `CONFIG_PATH`, `OWNER_POLICY_PATH` | `sandbox`, `traces`, `config/prefs.yaml`, `config/owner_policy.yaml` | runtime and validated owner-policy paths |
 | `HOST`, `PORT` | `127.0.0.1`, `8000` | dashboard bind (`PORT=0` falls back to 8000) |
 | `DASHBOARD_TOKEN` | unset | required when `HOST` is not loopback; send as `X-Dashboard-Token`, `Authorization: Bearer`, or `?token=` for SSE |
 | `MAIL_PROVIDER` | `mock` | `mock` \| `imap` \| `mailpit` |
@@ -164,6 +168,7 @@ uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback
 | `tests/test_reader_live.py` | streamed live Reader over a loopback HTTP server; strict schema, one repair, bounded transient retries and fail-closed behavior |
 | `tests/test_real_adapters.py` | IMAP (fake transport), CalDAV + Mailpit (real loopback HTTP), iCalendar `TZID`/`DURATION`/folded lines, gateway/fault-injection, provider selection |
 | `tests/test_deferred_decisions.py` | high-risk requests defer, send a safe holding reply where policy allows, and never emit approval steps |
+| `tests/test_owner_policy.py` | strict owner-policy YAML validation, booking/defer limits, gateway enforcement, and holding-reply preference |
 | `tests/test_server.py` | provider-backed `/api/state`; token auth and non-loopback lockdown; removed approval routes; inject → defer → outbox/digest update |
 | `tests/test_prefilter.py` | sender rate limit: dropped mail does not extend its own block window |
 | `tests/test_caldav_recurrence.py` | `RRULE`/`EXDATE` expansion: COUNT, INTERVAL, UNTIL, BYDAY, monthly clamping, TZID series, free/busy window filtering |

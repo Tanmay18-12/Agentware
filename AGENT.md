@@ -75,6 +75,11 @@ guard · `P6` budgets and rate limits · `P7` idempotency (`sha256(message_id, t
 `P8` dry run · `P9` every verdict emits a `PolicyDecision` event · `P10` unregistered calls are
 violations. `PX` (documented extension) marks a provider failure that was failed closed after retries.
 
+`config/owner_policy.yaml` is strict, versioned YAML loaded at startup. It defines auto-booking
+domains, senders that must always defer, attendee and duration ceilings, whether automatic booking
+is enabled, and whether safe holding replies may be sent. A malformed or unknown policy field fails
+startup; the decision layer and P5 both enforce the booking limits.
+
 ## Failure-mode matrix
 
 | Failure | Behaviour | Evidence |

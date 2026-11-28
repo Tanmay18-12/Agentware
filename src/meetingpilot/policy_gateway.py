@@ -134,6 +134,7 @@ class PolicyGateway:
         self.prefs = prefs
         self.settings = settings
         self.kill = kill
+        self.owner_policy = settings.owner_policy
 
     # -- public API ----------------------------------------------------
     async def execute(
@@ -207,7 +208,7 @@ class PolicyGateway:
         if action.tool == "mail.send_reply":
             guard_verdict = self._guard_send(args, envelope, action, runtime)
         elif action.tool == "calendar.confirm_event":
-            guard_verdict = await self._guard_book(args, runtime)
+            guard_verdict = await self._guard_book(args, runtime, envelope)
         if guard_verdict is not None:
             verdict, rules, explanation = guard_verdict
             return self._finish(action, verdict, rules, explanation, started)  # type: ignore[arg-type]
@@ -339,12 +340,50 @@ class PolicyGateway:
         return None
 
     async def _guard_book(
-        self, args: ConfirmEventArgs, runtime: ToolRuntime
+        self,
+        args: ConfirmEventArgs,
+        runtime: ToolRuntime,
+        envelope: EmailEnvelope | None,
     ) -> tuple[str, list[str], str] | None:
+        if not self.owner_policy.auto_booking_enabled:
+            return "BLOCK", ["P5"], "automatic booking is disabled by owner policy"
         if args.agent_tag != AGENT_TAG:
             return "BLOCK", ["P5"], "refusing to confirm an event the agent does not own"
-        if len(args.attendees) > self.prefs.max_attendees:
+        if envelope is None:
+            return "BLOCK", ["P5"], "sender context is required by owner booking policy"
+        booking_domains = self.owner_policy.booking_domains(self.prefs)
+        defer_senders = {
+            sender.lower()
+            for sender in (
+                *self.prefs.vip_senders,
+                *(self.owner_policy.always_defer_senders or ()),
+            )
+        }
+        sender_domain = envelope.from_addr.rsplit("@", 1)[-1].lower()
+        if (
+            not self.prefs.domain_allowed(sender_domain)
+            or sender_domain not in booking_domains
+            or envelope.from_addr.lower() in defer_senders
+        ):
+            return "BLOCK", ["P5"], "sender is not authorized by owner booking policy"
+        for attendee in args.attendees:
+            domain = attendee.rsplit("@", 1)[-1].lower()
+            if not self.prefs.domain_allowed(domain) or domain not in booking_domains:
+                return "BLOCK", ["P5"], "attendee domain is not authorized by owner booking policy"
+        attendee_limit = min(
+            self.prefs.max_attendees,
+            self.owner_policy.max_attendees
+            if self.owner_policy.max_attendees is not None
+            else self.prefs.max_attendees,
+        )
+        if len(args.attendees) > attendee_limit:
             return "GATE", ["P5"], f"{len(args.attendees)} attendees exceeds the cap"
+        duration_min = (args.end_utc - args.start_utc).total_seconds() / 60
+        if (
+            self.owner_policy.max_duration_min is not None
+            and duration_min > self.owner_policy.max_duration_min
+        ):
+            return "BLOCK", ["P5"], "event duration exceeds the owner policy limit"
         now = datetime.now(timezone.utc)
         if args.start_utc <= now:
             return "BLOCK", ["P5"], "event start is not in the future"

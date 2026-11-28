@@ -1,0 +1,11 @@
+version: 1
+auto_booking_enabled: true
+auto_book_domains:
+  - company.com
+  - partner.io
+  - example.com
+always_defer_senders:
+  - ceo@company.com
+max_attendees: 4
+max_duration_min: 90
+send_holding_reply: true

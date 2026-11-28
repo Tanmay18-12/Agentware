@@ -1,7 +1,7 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Feature claims include the specified approval-queue removal
-> (Phase 2); full-suite, lint, and isolated demo verification passed.
+> Audit date: **2026-11-28**. Feature claims include specified Phases 2–3 (autonomous deferral and
+> validated owner policy); full-suite, lint, and isolated demo verification passed.
 > Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
@@ -32,6 +32,7 @@ CI lives in
 | Two-phase booking + race re-check | COMPLETE | `orchestrator.py:476-594` | `test_two_phase_hold_recheck_gates_a_race` |
 | Post-commit verification/compensation | IMPLEMENTED, indirect coverage | `orchestrator.py:768` | no dedicated test for COMPENSATED |
 | Deferred owner-attention items; no approval queue or endpoints | COMPLETE | `orchestrator.py`, `server.py`, `event_bus.py` | durable digest state; full suite covers deferral and removed routes |
+| Strict owner policy | COMPLETE | `config.py`, `config/owner_policy.yaml`, `policy_gateway.py` | startup validation, decision-layer fallback, and P5 boundary tests |
 | Kill switch | COMPLETE | `kill_switch.py` | 4 tests incl. latency <1 s |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
 | Dashboard (SSE, feed, deferred items, inject, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/*` and `/events` require configured token; non-loopback bind fails closed without one; deferred-state API covered in full suite |
@@ -147,10 +148,11 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **139 tests, all passing** (specified Phase 2 full run). Coverage spans the
+Current: **153 tests, all passing** (specified Phase 3 full run). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
-real-adapter protocol stubs, deferred decisions, dashboard API, prefiltering, concurrency, the 32-case Trap
-Pack, CalDAV recurrence, adapter regressions, and IMAP cursor paging/persistence.
+real-adapter protocol stubs, deferred decisions, owner policy, dashboard API, prefiltering,
+concurrency, the 32-case Trap Pack, CalDAV recurrence, adapter regressions, and IMAP cursor
+paging/persistence.
 
 Missing coverage, in priority order:
 
@@ -310,4 +312,21 @@ Pack; the complete **139-test** suite passed; `make lint` passed; and an isolate
 completed all seven scenarios, verified every run chain and the index, and produced two deferred
 owner-attention items. No live credentials or external services were used.
 
-**Next:** proceed to specified Phase 3 — owner policy — and validate it in a separate phase commit.
+## 15. Specified Phase 3 update — validated owner policy
+
+**Change:** added strict, versioned `config/owner_policy.yaml` with explicit booking enablement,
+trusted domains, always-defer senders, attendee/duration limits, and holding-reply preference.
+`Settings.from_env` loads it from `OWNER_POLICY_PATH`; missing files, unknown keys, and invalid
+values fail startup. The decision layer falls back to safe proposals when booking is disabled, and
+P5 independently rejects disallowed sender/attendee domains and booking limits.
+
+**Decision:** retain `prefs.yaml` for calendar preferences and legacy sender restrictions; owner
+policy narrows those limits (attendee ceiling uses the stricter value, and booking domains must also
+pass the existing allowed/blocked-domain check). VIP senders from `prefs.yaml` remain deferred.
+
+**Verified:** focused policy, deferral, gateway and scheduler tests pass; the full **153-test** suite,
+`make lint`, isolated offline demo, and local live-Reader smoke test passed. Demo run chains and index
+verified; no external model or provider was contacted.
+
+**Next:** proceed to specified Phase 4 — bounded planner with fixed-pipeline fallback — in a separate
+phase commit after local verification.

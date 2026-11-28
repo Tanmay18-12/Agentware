@@ -46,14 +46,15 @@ MINUTES_SAVED = {
     "FAILED": 0.0,
 }
 
-# Identity, money and stranger risk stop the run before any clarification.
-IMMEDIATE_ESCALATION_RISKS = frozenset(
+# Identity, owner-policy and stranger risk stop automatic completion.
+IMMEDIATE_DEFER_RISKS = frozenset(
     {
         "unknown_external_domain",
         "vip_sender",
         "external_attendees",
         "money_or_legal_wording",
         "too_many_attendees",
+        "duration_over_policy",
     }
 )
 # A window the reader could not pin down is a question for the sender, not a guess.
@@ -109,6 +110,7 @@ class Orchestrator:
         self.bus = bus
         self.store = bus.store
         self.prefs: Prefs = settings.prefs
+        self.owner_policy = settings.owner_policy
         self.mail = mail
         self.calendar = calendar
         self.kill = kill
@@ -308,7 +310,6 @@ class Orchestrator:
                 envelope,
                 summary,
                 ["reader unavailable"],
-                send_holding_reply=True,
             )
             self._leave(run_id, 4, "reader_llm", "failed")
             return
@@ -484,8 +485,8 @@ class Orchestrator:
                 slots=slots[: self.prefs.max_proposals],
             )
 
-        risks = risk_flags(envelope, intent, self.prefs)
-        blocking = [risk for risk in risks if risk in IMMEDIATE_ESCALATION_RISKS]
+        risks = risk_flags(envelope, intent, self.prefs, self.owner_policy)
+        blocking = [risk for risk in risks if risk in IMMEDIATE_DEFER_RISKS]
         if blocking:
             return Decision(kind="DEFER", reasons=blocking, slots=slots[:1])
 
@@ -494,9 +495,21 @@ class Orchestrator:
                 kind="CLARIFY", reasons=intent.ambiguity or ["no time window in the request"]
             )
 
-        soft = [risk for risk in risks if risk not in IMMEDIATE_ESCALATION_RISKS]
+        soft = [risk for risk in risks if risk not in IMMEDIATE_DEFER_RISKS]
         if soft:
             return Decision(kind="DEFER", reasons=soft, slots=slots[:1])
+
+        if not self.owner_policy.auto_booking_enabled:
+            if slots:
+                return Decision(
+                    kind="PROPOSE",
+                    reasons=["automatic booking is disabled by owner policy"],
+                    slots=slots[: self.prefs.max_proposals],
+                )
+            return Decision(
+                kind="DEFER",
+                reasons=["automatic booking is disabled and no proposal slot is available"],
+            )
 
         if not slots:
             return Decision(kind="DEFER", reasons=["no conflict-free slot inside the policy"])
@@ -606,7 +619,7 @@ class Orchestrator:
                     run_id, "verify", "calendar.cancel_own_hold", {"event_id": event_id}, envelope
                 )
                 await self._gate_downgrade(
-                    run_id, envelope, summary, confirm, send_holding_reply=True
+                    run_id, envelope, summary, confirm
                 )
                 return
 
@@ -704,7 +717,7 @@ class Orchestrator:
         summary: RunSummary,
         reasons: list[str],
         *,
-        send_holding_reply: bool = True,
+        send_holding_reply: bool | None = None,
     ) -> None:
         subject, body = render_holding_reply()
         item_id = f"defer_{uuid.uuid4().hex[:10]}"
@@ -727,7 +740,12 @@ class Orchestrator:
         )
 
         sent = None
-        if send_holding_reply:
+        should_send_holding_reply = (
+            self.owner_policy.send_holding_reply
+            if send_holding_reply is None
+            else send_holding_reply
+        )
+        if should_send_holding_reply:
             sent = await self._act(
                 run_id,
                 "act",
@@ -773,7 +791,7 @@ class Orchestrator:
         summary: RunSummary,
         gate: GatewayResult,
         *,
-        send_holding_reply: bool,
+        send_holding_reply: bool | None = None,
     ) -> None:
         await self._defer(
             run_id,

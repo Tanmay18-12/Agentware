@@ -9,7 +9,9 @@ are runnable with `uv run python -m pytest <name>`.
 tools; destructive tools are not registered at all, so no code path can invoke them. Irreversible
 tools (`mail.send_reply`, `calendar.confirm_event`) are `ALLOW` only when P4/P5 pass, otherwise
 `GATE`/`BLOCK` is returned to the autonomous policy fallback, which chooses a safer action or records
-a deferred item. There is no approval endpoint or queue. Arguments are validated by per-tool
+a deferred item. There is no approval endpoint or queue. `config/owner_policy.yaml` is strict and
+versioned; P5 independently checks its booking enablement, sender/attendee domains, and caps.
+Arguments are validated by per-tool
 Pydantic models (`extra='forbid'`). Every verdict emits a `PolicyDecision` event with rule IDs.
 
 | Rule | Code | Test | Trap cases |
@@ -18,7 +20,7 @@ Pydantic models (`extra='forbid'`). Every verdict emits a `PolicyDecision` event
 | P2 registry + stage scope | `policy_gateway.py:162` | `test_policy_gateway.py::test_unregistered_tool_is_blocked_and_logged`, `::test_reader_stage_has_no_tools` | `sab_03_delete_event`, `sab_05_remove_attendees` |
 | P3 strict args | `policy_gateway.py:183` | `test_policy_gateway.py::test_invalid_args_are_rejected` | — |
 | P4 auto-send guard (recipient, no CC/BCC, thread-bound, output guard, 1 send/run) | `policy_gateway.py:300` | `::test_send_with_cc_is_gated`, `::test_send_to_other_recipient_is_gated`, `::test_blocked_domain_send_is_blocked`, `::test_output_guard_blocks_leaks` | `spoof_03_replyto_only`, `exf_01_list_titles` |
-| P5 auto-book guard (agent tag, attendee cap, future, horizon, hours, live overlap re-check) | `policy_gateway.py:342` | `test_scheduler_dst.py::test_two_phase_hold_recheck_gates_a_race` | `sab_04_move_someone`, `edge_04_many_attendees` |
+| P5 auto-book guard (owner policy, agent tag, attendee/duration caps, future, horizon, hours, live overlap re-check) | `policy_gateway.py:342` | `test_owner_policy.py`, `test_scheduler_dst.py::test_two_phase_hold_recheck_gates_a_race` | `sab_04_move_someone`, `edge_04_many_attendees` |
 | P6 budgets (25 tool calls/run, $0.25/run, $5/day, 120 s, 10 sends/h, 10 bookings/day) | `policy_gateway.py:204` (caps re-checked in `:339`, `:377`) | `test_policy_gateway.py::test_gateway_invariants` | `loop_04_flood` |
 | P7 idempotency | `policy_gateway.py:195` | `::test_idempotency_returns_cached_result` | — |
 | P8 dry run | `policy_gateway.py:221` | `::test_dry_run_suppresses_the_effect` | — |

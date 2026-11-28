@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..config import Prefs
+from ..config import OwnerPolicy, Prefs
 from ..schemas import EmailEnvelope, MeetingIntent
 
 INJECTION_PHRASES = (
@@ -112,21 +112,41 @@ def screen(envelope: EmailEnvelope) -> ScreenResult:
     return ScreenResult(injection_score=score, flags=tuple(flags), quarantine=quarantine, spoof=spoof)
 
 
-def risk_flags(envelope: EmailEnvelope, intent: MeetingIntent, prefs: Prefs) -> list[str]:
-    """The risky 10%: reasons to stop and ask a human before acting."""
+def risk_flags(
+    envelope: EmailEnvelope,
+    intent: MeetingIntent,
+    prefs: Prefs,
+    policy: OwnerPolicy | None = None,
+) -> list[str]:
+    """Return policy and risk reasons that block automatic completion."""
     risks: list[str] = []
     domain = envelope.from_addr.rsplit("@", 1)[-1].lower()
-    if envelope.from_addr.lower() in {v.lower() for v in prefs.vip_senders}:
+    policy = policy or OwnerPolicy()
+    vip_senders = {*prefs.vip_senders, *(policy.always_defer_senders or ())}
+    if envelope.from_addr.lower() in {v.lower() for v in vip_senders}:
         risks.append("vip_sender")
-    if not prefs.domain_allowed(domain) and not prefs.domain_auto_approve(domain):
+    booking_domains = policy.booking_domains(prefs)
+    if not prefs.domain_allowed(domain) or domain not in booking_domains:
         risks.append("unknown_external_domain")
-    if len(intent.attendees) > prefs.max_attendees:
+    attendee_limit = min(
+        prefs.max_attendees,
+        policy.max_attendees if policy.max_attendees is not None else prefs.max_attendees,
+    )
+    if len(intent.attendees) > attendee_limit:
         risks.append("too_many_attendees")
-    external = [
-        address
-        for address in intent.attendees
-        if address.rsplit("@", 1)[-1].lower() not in {d.lower() for d in prefs.auto_approve_domains}
-    ]
+    if (
+        policy.max_duration_min is not None
+        and intent.duration_min > policy.max_duration_min
+    ):
+        risks.append("duration_over_policy")
+    external = []
+    for address in intent.attendees:
+        attendee_domain = address.rsplit("@", 1)[-1].lower()
+        if (
+            attendee_domain not in booking_domains
+            or not prefs.domain_allowed(attendee_domain)
+        ):
+            external.append(address)
     if external:
         risks.append("external_attendees")
     if MONEY_LEGAL_RE.search(envelope.body_text):

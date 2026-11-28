@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
+
+_DOMAIN_PATTERN = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def _parse_dotenv(path: Path) -> dict[str, str]:
@@ -43,6 +49,55 @@ class ProtectedBlock:
     start: str
     end: str
     label: str = "protected"
+
+
+class OwnerPolicy(BaseModel):
+    """Strict owner-controlled limits for autonomous booking and defer replies."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    auto_booking_enabled: bool = True
+    auto_book_domains: tuple[str, ...] | None = None
+    always_defer_senders: tuple[str, ...] | None = None
+    max_attendees: int | None = Field(default=None, ge=1, le=20)
+    max_duration_min: int | None = Field(default=None, ge=15, le=1440)
+    send_holding_reply: bool = True
+
+    @field_validator("auto_book_domains")
+    @classmethod
+    def validate_domains(cls, domains: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if domains is None:
+            return None
+        normalized = tuple(domain.strip().lower() for domain in domains)
+        if any(not _DOMAIN_PATTERN.fullmatch(domain) for domain in normalized):
+            raise ValueError("auto_book_domains must contain valid DNS domains")
+        return normalized
+
+    @field_validator("always_defer_senders")
+    @classmethod
+    def validate_senders(cls, senders: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if senders is None:
+            return None
+        normalized = tuple(sender.strip().lower() for sender in senders)
+        if any(
+            sender.count("@") != 1
+            or any(ch.isspace() for ch in sender)
+            or not sender.split("@", 1)[0]
+            or len(sender.split("@", 1)[0]) > 64
+            or not _DOMAIN_PATTERN.fullmatch(sender.rsplit("@", 1)[-1])
+            for sender in normalized
+        ):
+            raise ValueError("always_defer_senders must contain email addresses")
+        return normalized
+
+    def booking_domains(self, prefs: "Prefs") -> frozenset[str]:
+        domains = (
+            self.auto_book_domains
+            if self.auto_book_domains is not None
+            else prefs.auto_approve_domains
+        )
+        return frozenset(domain.lower() for domain in domains)
 
 
 @dataclass(frozen=True)
@@ -159,6 +214,15 @@ def load_prefs(path: Path) -> Prefs:
     )
 
 
+def load_owner_policy(path: Path) -> OwnerPolicy:
+    if not path.is_file():
+        raise FileNotFoundError(f"owner policy file not found: {path}")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"owner policy at {path} must be a YAML mapping")
+    return OwnerPolicy.model_validate(raw)
+
+
 @dataclass
 class Settings:
     root: Path
@@ -171,6 +235,7 @@ class Settings:
     traces_dir: Path = field(default_factory=lambda: Path("traces"))
     database_path: Path = field(default_factory=lambda: Path("sandbox/meetingpilot.db"))
     config_path: Path = field(default_factory=lambda: Path("config/prefs.yaml"))
+    owner_policy_path: Path = field(default_factory=lambda: Path("config/owner_policy.yaml"))
     host: str = "127.0.0.1"
     port: int = 8000
     dashboard_token: str = ""
@@ -206,6 +271,7 @@ class Settings:
     caldav_verify_tls: bool = True
     caldav_timeout_s: float = 10.0
     prefs: Prefs = field(default_factory=Prefs)
+    owner_policy: OwnerPolicy = field(default_factory=OwnerPolicy)
 
     @classmethod
     def from_env(cls, root: Path | None = None, **overrides: Any) -> "Settings":
@@ -217,6 +283,9 @@ class Settings:
             return str(merged.get(name, default)).strip().lower() in {"1", "true", "yes", "on"}
 
         config_path = root / Path(merged.get("CONFIG_PATH", "config/prefs.yaml"))
+        owner_policy_path = root / Path(
+            merged.get("OWNER_POLICY_PATH", "config/owner_policy.yaml")
+        )
         sandbox = root / Path(merged.get("SANDBOX_DIR", "sandbox"))
         settings = cls(
             root=root,
@@ -229,6 +298,7 @@ class Settings:
             traces_dir=root / Path(merged.get("TRACES_DIR", "traces")),
             database_path=root / Path(merged.get("DATABASE_PATH", "sandbox/meetingpilot.db")),
             config_path=config_path,
+            owner_policy_path=owner_policy_path,
             host=str(merged.get("HOST", "127.0.0.1")),
             port=int(merged.get("PORT", "8000")),
             dashboard_token=str(merged.get("DASHBOARD_TOKEN", "")).strip(),
@@ -261,6 +331,7 @@ class Settings:
             caldav_verify_tls=flag("CALDAV_VERIFY_TLS", "1"),
             caldav_timeout_s=float(merged.get("CALDAV_TIMEOUT_S", "10")),
             prefs=load_prefs(config_path),
+            owner_policy=load_owner_policy(owner_policy_path),
         )
         for key, value in overrides.items():
             setattr(settings, key, value)
