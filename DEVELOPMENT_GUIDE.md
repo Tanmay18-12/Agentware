@@ -99,10 +99,15 @@ yields `DUPLICATE` (expected dedupe).
 ```bash
 uv run meetingpilot watch                  # mock: moves sandbox/inbox files to sandbox/processed
 MAIL_PROVIDER=mailpit uv run meetingpilot watch --interval 5   # real: polls the provider
+MAIL_PROVIDER=imap uv run meetingpilot watch --interval 5      # durable UID cursor in state DB
 ```
 
 Both loops were **not** executed end-to-end during the audit (they run forever); the provider polling
-function is `cli._watch_provider` (`cli.py:200`).
+function is `cli._watch_provider` (`cli.py:200`). IMAP watch stores its last completed UID and
+UIDVALIDITY in SQLite and reads bounded pages, so restarts and bursts resume from the last handled
+message. If UIDVALIDITY changes (mailbox recreated), polling restarts from the first UID. Mailpit
+continues to use its existing latest-message polling and Message-ID dedupe; it does not yet expose a
+stable incremental cursor.
 
 ### Real Mailpit + Radicale (verified 2026-11-27)
 

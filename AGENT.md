@@ -87,6 +87,7 @@ violations. `PX` (documented extension) marks a provider failure that was failed
 | Post-commit mismatch | cancel own event, mark `COMPENSATED` | `orchestrator.py:788` |
 | Kill switch mid-run | tasks cancelled, pending work halted, `HALTED` summary | `kill_switch.py:85` |
 | Duplicate delivery | exactly-once effects via P7 + Message-ID dedupe | `event_bus.py`, `test_replay_and_audit.py` |
+| IMAP polling restart or burst | durable UID/UIDVALIDITY cursor; bounded pages advance only after handling | `cli.py`, `adapters/imap_mail.py`, `tests/test_real_adapters.py` |
 
 ## Data model
 
@@ -99,6 +100,6 @@ violations. `PX` (documented extension) marks a provider failure that was failed
 ```bash
 uv sync --extra dev
 make demo        # seed + 7 end-to-end runs, offline
-make test        # 116 tests including the 32-case trap pack (also runs in CI)
+uv run python -m pytest  # full suite including the 32-case trap pack (also runs in CI)
 make serve       # http://127.0.0.1:8000
 ```

@@ -21,6 +21,33 @@ from .base import ProviderError, ProviderTimeout, ServerError
 from .smtp_mail import SmtpSender, build_message
 
 
+def _uidvalidity(client: Any) -> str:
+    value = _response_value(client, "UIDVALIDITY")
+    return value or "unknown"
+
+
+def _uidnext(client: Any) -> int | None:
+    value = _response_value(client, "UIDNEXT")
+    try:
+        return int(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def _response_value(client: Any, name: str) -> str | None:
+    response = getattr(client, "response", None)
+    if not callable(response):
+        return None
+    try:
+        _kind, values = response(name)
+    except (imaplib.IMAP4.error, OSError):
+        return None
+    if not values:
+        return None
+    value = values[0]
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
 class ImapMail:
     def __init__(self, settings: Settings, *, imap_factory: Any | None = None, smtp_factory: Any | None = None):
         self.settings = settings
@@ -72,6 +99,55 @@ class ImapMail:
     # -- read side -----------------------------------------------------
     async def list_new(self, mailbox: str = "inbox", limit: int = 10) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._list_new_sync, mailbox, limit)
+
+    async def list_new_after(
+        self, cursor: dict[str, Any] | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_new_after_sync, cursor, limit)
+
+    def _list_new_after_sync(
+        self, cursor: dict[str, Any] | None, limit: int
+    ) -> list[dict[str, Any]]:
+        folder = self.settings.imap_mailbox
+        with self._imap() as client:
+            self._select(client, folder)
+            validity = _uidvalidity(client)
+            after_uid = 0
+            if cursor and cursor.get("uidvalidity") == validity:
+                try:
+                    after_uid = max(0, int(cursor.get("uid", 0)))
+                except (TypeError, ValueError):
+                    after_uid = 0
+            uidnext = _uidnext(client)
+            if uidnext is not None and after_uid + 1 >= uidnext:
+                return []
+            if uidnext is None:
+                uids = [
+                    uid for uid in self._search(client, "ALL")
+                    if int(uid) > after_uid
+                ][: max(1, limit)]
+            else:
+                uids = self._search(client, f"UID {after_uid + 1}:*")[: max(1, limit)]
+            items: list[dict[str, Any]] = []
+            for uid in uids:
+                status, data = client.uid(
+                    "fetch", uid, "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)])"
+                )
+                if status != "OK" or not isinstance(data, list):
+                    raise ProviderError(f"imap fetch failed for UID {uid!r}")
+                header = next((part[1] for part in data if isinstance(part, tuple)), b"")
+                parsed = message_from_bytes(header)
+                items.append(
+                    {
+                        "id": uid.decode() if isinstance(uid, bytes) else str(uid),
+                        "uidvalidity": validity,
+                        "message_id": str(parsed.get("Message-ID", "")).strip("<> "),
+                        "subject": str(parsed.get("Subject", "")),
+                        "from_addr": _first_address(str(parsed.get("From", ""))),
+                        "size_bytes": _size_from(data),
+                    }
+                )
+            return items
 
     def _list_new_sync(self, mailbox: str, limit: int) -> list[dict[str, Any]]:
         folder = self.settings.imap_mailbox if mailbox == "inbox" else self.settings.imap_drafts_mailbox

@@ -52,6 +52,9 @@ every step ──► EVENT BUS ──┬─► hash-chained JSONL audit (traces/
 - **Fail closed.** Exception, low confidence, schema failure or a blocked action ⇒ `ESCALATE`
   (draft + queue) or `QUARANTINE`, never "proceed anyway".
 - **Kill switch everywhere.** Checked before every LLM call, every tool call, and between retries.
+- **Resumable IMAP polling.** `watch` checkpoints UID and UIDVALIDITY in the local state database,
+  processes bounded pages, and advances only after each message has been handled or explicitly
+  skipped as duplicate/malformed.
 - **Live Reader.** Live responses stream as server-sent events, transient HTTP/transport failures
   receive bounded retries, and invalid structured output gets one repair attempt. Cassette remains
   the default for offline judging.

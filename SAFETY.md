@@ -1,7 +1,7 @@
 # SAFETY.md — the four safety features, each with a mechanism, a test and a trap case
 
 Every claim below is enforced in code. `file:line` references point at the current tree; test names
-are runnable with `uv run pytest <name>`.
+are runnable with `uv run python -m pytest <name>`.
 
 ## 1. Guardrails (+1) — tools that cannot be called, actions that need a human
 

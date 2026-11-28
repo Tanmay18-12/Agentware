@@ -200,21 +200,40 @@ def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
 def _watch_provider(args: argparse.Namespace, services: Services) -> int:
     settings = services.settings
     ingest = Ingest(settings, services.bus.store)
+    list_after = getattr(services.mail, "list_new_after", None)
+    cursor_name = f"watch:{settings.mail_provider}:{settings.imap_mailbox}"
     print(f"polling {settings.mail_provider} every {args.interval}s (ctrl-c to stop)")
     try:
         while True:
-            for item in asyncio.run(services.mail.list_new(limit=10)):  # type: ignore[attr-defined]
+            cursor = services.bus.store.get_watch_cursor(cursor_name) if callable(list_after) else None
+            items = (
+                asyncio.run(list_after(cursor, limit=50))
+                if callable(list_after)
+                else asyncio.run(services.mail.list_new(limit=10))  # type: ignore[attr-defined]
+            )
+            for item in items:
+                def advance_cursor() -> None:
+                    if callable(list_after):
+                        services.bus.store.set_watch_cursor(
+                            cursor_name,
+                            {"uidvalidity": item["uidvalidity"], "uid": int(item["id"])},
+                        )
+
                 record = asyncio.run(services.mail.read(item["id"]))  # type: ignore[attr-defined]
                 if not record:
+                    advance_cursor()
                     continue
                 try:
                     envelope = ingest.from_raw(str(record["raw"]).encode())
                 except DuplicateMessage:
+                    advance_cursor()
                     continue
                 except (MalformedMessage, ValueError) as error:
                     print(f"skipping {item['id']}: {error}", file=sys.stderr)
+                    advance_cursor()
                     continue
                 summary = asyncio.run(services.orchestrator.handle(envelope))
+                advance_cursor()
                 print(
                     f"{item['id']:<16} → {summary.outcome:<18} decision={summary.decision} "
                     f"run={summary.run_id}"

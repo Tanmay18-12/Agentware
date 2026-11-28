@@ -243,7 +243,8 @@ SMTP confirmation into Mailpit → follow-up JSONL → label (local) → verify 
 
 ## 7. APIs and storage (summary)
 
-Dashboard endpoints (`server.py:85-168`), no auth, loopback only by default:
+Dashboard endpoints (`server.py`): loopback by default; `DASHBOARD_TOKEN` guards `/api/*` and
+`/events` when configured, and non-loopback hosts are locked down unless a token is set:
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -257,7 +258,7 @@ Dashboard endpoints (`server.py:85-168`), no auth, loopback only by default:
 | POST | `/api/inject` | process a sample name or inline email JSON |
 
 SQLite `sandbox/meetingpilot.db` tables: `events`, `runs`, `idempotency`, `seen_messages`,
-`window_counters`, `totals`, `approvals`, `thread_state` (`event_bus.py:46-82`).
+`watch_cursors`, `window_counters`, `totals`, `approvals`, `thread_state` (`event_bus.py`).
 Mock calendar `sandbox/calendar.db`: `events` (id, title, start/end UTC, attendees, status, agent_tag,
 created_at). Audit: `traces/<run_id>.jsonl` + `<run_id>.context.json` + `traces/index.jsonl`.
 

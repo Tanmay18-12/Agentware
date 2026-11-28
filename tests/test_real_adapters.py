@@ -129,6 +129,7 @@ class FakeImap:
         self.appended: list[tuple[str, bytes]] = []
         self.fail_copy = False
         self.credentials: tuple[str, str] | None = None
+        self.uidvalidity = "1"
 
     def _match(self, uid: str) -> dict[str, Any] | None:
         return next((item for item in self.messages if item["uid"] == uid), None)
@@ -151,12 +152,29 @@ class FakeImap:
     def logout(self) -> tuple[str, list[bytes]]:
         return "BYE", [b"bye"]
 
+    def response(self, name: str) -> tuple[str, list[bytes]]:
+        if name == "UIDVALIDITY":
+            return name, [self.uidvalidity.encode()]
+        if name == "UIDNEXT":
+            next_uid = max((int(item["uid"]) for item in self.messages), default=0) + 1
+            return name, [str(next_uid).encode()]
+        return name, []
+
     def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
         command = command.lower()
         if command == "search":
             query = str(args[-1])
             if query.strip().upper() == "ALL":
                 return "OK", [" ".join(item["uid"] for item in self.messages).encode()]
+            if query.upper().startswith("UID "):
+                first = int(query.split()[1].split(":", 1)[0])
+                return "OK", [
+                    " ".join(
+                        item["uid"]
+                        for item in self.messages
+                        if int(item["uid"]) >= first
+                    ).encode()
+                ]
             wanted = query.split('"', 2)[1] if '"' in query else query
             matches = [
                 item["uid"]
@@ -647,6 +665,34 @@ def test_imap_lists_and_reads_messages(imap):
     assert record is not None
     assert record["id"] == "2"
     assert "10:00 IST" in record["raw"]
+
+
+def test_imap_watch_cursor_pages_and_resets_on_uidvalidity_change(imap):
+    _settings_obj, mail, fake, _sent = imap
+
+    first_page = asyncio.run(mail.list_new_after(None, limit=1))
+    assert [item["id"] for item in first_page] == ["1"]
+    cursor = {"uidvalidity": first_page[0]["uidvalidity"], "uid": first_page[0]["id"]}
+
+    second_page = asyncio.run(mail.list_new_after(cursor, limit=1))
+    assert [item["id"] for item in second_page] == ["2"]
+    cursor = {"uidvalidity": second_page[0]["uidvalidity"], "uid": second_page[0]["id"]}
+    assert asyncio.run(mail.list_new_after(cursor, limit=1)) == []
+
+    fake.uidvalidity = "2"
+    reset_page = asyncio.run(mail.list_new_after(cursor, limit=1))
+    assert [item["id"] for item in reset_page] == ["1"]
+    assert reset_page[0]["uidvalidity"] == "2"
+
+
+def test_watch_cursor_persists_in_state_store(imap):
+    settings, _mail, _fake, _sent = imap
+    store = EventBus(settings).store
+    cursor = {"uidvalidity": "7", "uid": 12}
+
+    store.set_watch_cursor("watch:imap:INBOX", cursor)
+
+    assert store.get_watch_cursor("watch:imap:INBOX") == cursor
 
 
 def test_imap_draft_is_appended_to_drafts(imap):

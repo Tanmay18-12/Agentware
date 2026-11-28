@@ -10,7 +10,7 @@ demo: seed        ## full offline end-to-end run (no API keys, no network)
 	uv run meetingpilot demo
 
 test:             ## full suite: gateway, DST, kill switch, audit, trap pack
-	uv run pytest -v
+	uv run python -m pytest -v
 
 serve:            ## dashboard at http://127.0.0.1:8000
 	uv run meetingpilot serve

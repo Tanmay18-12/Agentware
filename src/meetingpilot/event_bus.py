@@ -66,6 +66,9 @@ class StateStore:
                 CREATE TABLE IF NOT EXISTS seen_messages (
                     message_id TEXT PRIMARY KEY, first_seen TEXT
                 );
+                CREATE TABLE IF NOT EXISTS watch_cursors (
+                    name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS window_counters (
                     name TEXT NOT NULL, ts REAL NOT NULL
                 );
@@ -218,6 +221,22 @@ class StateStore:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    def get_watch_cursor(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM watch_cursors WHERE name = ?", (name,)
+            ).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def set_watch_cursor(self, name: str, value: dict[str, Any]) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO watch_cursors (name, value, updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET value=excluded.value, "
+                "updated_at=excluded.updated_at",
+                (name, canonical(value), now_iso()),
+            )
 
     # -- counters ------------------------------------------------------
     def hit(self, name: str, at: float | None = None) -> None:

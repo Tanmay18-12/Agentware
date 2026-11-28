@@ -1,7 +1,7 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-27**. All claims below were checked against the tree and by running the suite
-> (`uv run pytest` → **110 passed**, ~18 s) unless marked **assumption** or **unverified**.
+> Audit date: **2026-11-28**. Feature claims below are updated through the IMAP watch-cursor phase;
+> test counts and verification are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
 
@@ -9,10 +9,11 @@
 
 Functional, submission-ready **hackathon MVP** for Track T1, with a working offline demo, four safety
 bonuses, a 32-case Trap Pack, and opt-in real providers (Mailpit verified, CalDAV verified, IMAP
-tested against a fake). It is **not** production software (single process, SQLite, no auth/TLS,
-single owner).
+tested against a fake). It is **not** production software (single process, SQLite, no per-user
+authentication/TLS, single owner).
 
-Repository state: `main` at `9fff857`, no tagged release. CI lives in
+Repository state: `remove-internal-planning-docs`, one local Phase 1 commit ahead of `origin/main`.
+CI lives in
 `.github/workflows/test.yml` (pytest on Python 3.11 and 3.13).
 
 ## 2. Feature status
@@ -32,13 +33,13 @@ Repository state: `main` at `9fff857`, no tagged release. CI lives in
 | Approval queue + approve/reject endpoints | COMPLETE | `orchestrator.py:835`, `server.py:140`, `event_bus.py:273` | approve books + sends through the gateway, reject sends nothing, approvals survive kill/resume; double-decide is rejected (`tests/test_approvals.py`, `tests/test_server.py`) |
 | Kill switch | COMPLETE | `kill_switch.py` | 4 tests incl. latency <1 s |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
-| Dashboard (SSE, feed, queue, inject, KILL) | COMPLETE for state/queue; no auth | `server.py`, `static/index.html` | `/api/state` now reads mail/calendar providers; verified against real Mailpit (inbox) and mock calendar; no browser-level run |
+| Dashboard (SSE, feed, queue, inject, KILL) | COMPLETE for state/queue; token auth supported | `server.py`, `static/index.html` | `/api/*` and `/events` require configured token; non-loopback bind fails closed without one; no browser-level run |
 | Mock mail/calendar adapters | COMPLETE | `adapters/mock_*.py` | demo + tests |
 | Mailpit adapter | COMPLETE (verified real) | `adapters/mailpit_mail.py` | read + SMTP reply + PROPOSE confirmed against Mailpit v1.34.0 |
 | IMAP/SMTP adapter | IMPLEMENTED BUT UNVERIFIED (real server) | `adapters/imap_mail.py`, `smtp_mail.py` | fake IMAP/SMTP transport tests only |
 | CalDAV adapter | COMPLETE (verified real) | `adapters/caldav_calendar.py` | Radicale hold/confirm/cancel/freebusy + PROPOSE; foreign `TZID`/`DURATION` decoded; `RRULE`/`EXDATE` expanded for free/busy; failed collections are re-probed |
 | Fault injection + fail-closed retries | COMPLETE | `adapters/fault_injector.py`, `policy_gateway.py:230-300` | 429/503/malformed/partial tests |
-| Real-provider `watch` loop | IMPLEMENTED, UNVERIFIED | `cli.py:200-226` | never run as a loop |
+| Real-provider `watch` loop | IMAP cursor implemented; full loop unverified | `cli.py`, `adapters/imap_mail.py` | focused UID paging/reset and SQLite persistence tests; no real server loop yet |
 | Trap Pack | COMPLETE | `tests/trap_pack/` | 32/32 pass, report regenerated |
 | Gmail / Google Calendar OAuth | NOT IMPLEMENTED | — | plan COULD; use IMAP/CalDAV |
 | Reschedule/cancel of existing events | NOT IMPLEMENTED (by design) | `orchestrator.py:398-410` | always ESCALATE |
@@ -146,10 +147,10 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **130 tests, all passing**. Breakdown: gateway 10 (incl. 60-example Hypothesis property),
-scheduler/DST/validator 19, kill switch 4, replay/audit 6, live reader 5, real adapters 27
-(incl. the TZID/DURATION and ambiguity regressions), approvals 3, dashboard 5, prefilter 2, concurrency 1, trap pack 33
-(32 cases + report), caldav recurrence 10, adapter regressions 4, plus helpers.
+Current: **135 tests, all passing** (full run after the Phase 2 cursor change). Coverage spans the
+policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
+real-adapter protocol stubs, approvals, dashboard API, prefiltering, concurrency, the 32-case Trap
+Pack, CalDAV recurrence, adapter regressions, and IMAP cursor paging/persistence.
 
 Missing coverage, in priority order:
 
@@ -176,9 +177,9 @@ Missing coverage, in priority order:
 | Keep mock providers as default; real opt-in | `.env.example`, `cli.build_*` | documented |
 | Dashboard unauthenticated, loopback | `config.host`, `server.py` | inferred (local demo scope) |
 
-Open decisions: whether CalDAV must support third-party client events (recommended yes); whether the
-dashboard should require a token even on loopback; whether to persist provider cursor/state for
-`watch`.
+Open decisions: whether CalDAV must support third-party client events (recommended yes); TLS and
+per-user identity for non-loopback dashboard deployments; stable incremental cursor support for
+Mailpit if its API can provide one.
 
 ## 7. Prioritized roadmap
 
@@ -199,7 +200,7 @@ both with regression tests.)*
 3. Structured logging with run/step IDs; keep JSONL as the audit source of truth.
 4. *(Done 2026-11-28: atomic event sequence allocation — BUG-09.)* Optional connection/HTTP
    pooling (BUG-10) remains.
-5. Provider cursor/`processed` state for `watch` so more than the latest N messages are handled.
+5. *(Done 2026-11-28: IMAP `watch` pages by UID/UIDVALIDITY and stores the last handled UID in SQLite; Mailpit still uses latest-message polling.)* Extend stable cursors to other providers if their APIs support them.
 6. ICS attachment parsing (`RRULE`/`EXDATE` support landed 2026-11-28).
 7. Clean up test temp dirs (BUG-13), `.env.example` (BUG-12).
 
@@ -250,3 +251,19 @@ the dashboard is holding the same SQLite database open; the development guide no
 external model endpoint. A full stream that is interrupted after partial content may incur provider
 cost not represented in the successful response's usage report; the current local-cost estimate is
 based on usage values received from completed model responses.
+
+## 11. Phase 2 update — resumable IMAP watch
+
+**Change:** IMAP watch now reads bounded UID pages, stores the last completed UID and mailbox
+UIDVALIDITY in the existing SQLite state database, and resumes from that cursor after restart. A
+changed UIDVALIDITY resets the cursor; UIDNEXT prevents a completed mailbox from repeating its last
+UID. The cursor advances after a message is successfully run or explicitly classified as missing,
+duplicate, or malformed. A provider fetch/run exception leaves the current page's unprocessed UID
+available for the next poll.
+
+**Decision:** keep cursor state in the existing local state database; do not mark IMAP messages read
+or move/copy messages. The cursor is keyed by configured IMAP mailbox. Mailpit remains on latest-item
+polling because its current adapter does not expose a stable incremental cursor.
+
+**Verified:** focused IMAP adapter tests cover paging, empty pages, UIDVALIDITY reset, and SQLite
+cursor persistence. Real Dovecot/GreenMail watch-loop behavior remains unverified.
