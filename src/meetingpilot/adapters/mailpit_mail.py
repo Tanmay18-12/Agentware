@@ -130,3 +130,13 @@ class MailpitMail:
             cc=cc,
             bcc=bcc,
         )
+
+    async def send_digest(
+        self, job_id: str, to: str, subject: str, body: str
+    ) -> dict[str, Any]:
+        return await self.sender.send(
+            to=to,
+            subject=subject,
+            body=body,
+            thread_id=f"digest-{job_id}",
+        )

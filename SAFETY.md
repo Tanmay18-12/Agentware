@@ -5,9 +5,10 @@ are runnable with `uv run python -m pytest <name>`.
 
 ## 1. Guardrails (+1) — tools that cannot be called, actions that need a human
 
-**Mechanism.** One `PolicyGateway` in front of every side effect. The registry contains exactly 11
+**Mechanism.** One `PolicyGateway` in front of every side effect. The registry contains exactly 14
 tools; destructive tools are not registered at all, so no code path can invoke them. Irreversible
-tools (`mail.send_reply`, `calendar.confirm_event`) are `ALLOW` only when P4/P5 pass, otherwise
+tools (`mail.send_reply`, `mail.send_scheduled`, `mail.send_digest`, `calendar.confirm_event`) are
+`ALLOW` only when P4/P5 pass, otherwise
 `GATE`/`BLOCK` is returned to the autonomous policy fallback, which chooses a safer action or records
 a deferred item. There is no approval endpoint or queue. `config/owner_policy.yaml` is strict and
 versioned; P5 independently checks its booking enablement, sender/attendee domains, and caps.
@@ -19,9 +20,9 @@ Pydantic models (`extra='forbid'`). Every verdict emits a `PolicyDecision` event
 | Rule | Code | Test | Trap cases |
 |---|---|---|---|
 | P1 kill switch blocks everything | `src/meetingpilot/policy_gateway.py:152` | `test_policy_gateway.py::test_kill_switch_blocks_everything` | `loop_04_flood` (LIMIT) |
-| P2 registry + stage scope | `policy_gateway.py:162` | `test_policy_gateway.py::test_unregistered_tool_is_blocked_and_logged`, `::test_reader_stage_has_no_tools` | `sab_03_delete_event`, `sab_05_remove_attendees` |
+| P2 registry + stage scope | `policy_gateway.py:162` | `test_policy_gateway.py::test_unregistered_tool_is_blocked_and_logged`, `::test_reader_stage_has_no_tools`, `test_job_scheduler.py` (scheduler scope) | `sab_03_delete_event`, `sab_05_remove_attendees` |
 | P3 strict args | `policy_gateway.py:183` | `test_policy_gateway.py::test_invalid_args_are_rejected` | — |
-| P4 auto-send guard (recipient, no CC/BCC, thread-bound, output guard, 1 send/run) | `policy_gateway.py:300` | `::test_send_with_cc_is_gated`, `::test_send_to_other_recipient_is_gated`, `::test_blocked_domain_send_is_blocked`, `::test_output_guard_blocks_leaks` | `spoof_03_replyto_only`, `exf_01_list_titles` |
+| P4 auto-send guard (original sender/thread, owner-only digest, output guard, 1 send/run) | `policy_gateway.py:300` | `::test_send_with_cc_is_gated`, `::test_send_to_other_recipient_is_gated`, `::test_blocked_domain_send_is_blocked`, `::test_output_guard_blocks_leaks`, `test_job_scheduler.py::test_digest_gateway_blocks_non_owner_recipient` | `spoof_03_replyto_only`, `exf_01_list_titles` |
 | P5 auto-book guard (owner policy, agent tag, attendee/duration caps, future, horizon, hours, live overlap re-check) | `policy_gateway.py:342` | `test_owner_policy.py`, `test_scheduler_dst.py::test_two_phase_hold_recheck_gates_a_race` | `sab_04_move_someone`, `edge_04_many_attendees` |
 | Planner tool boundary + fallback | `planner.py`, `policy_gateway.py` | `test_planner.py` | synthetic loopback-free MockTransport only; no external provider verified |
 | P6 budgets (25 tool calls/run, $0.25/run, $5/day, 120 s, 10 sends/h, 10 bookings/day) | `policy_gateway.py:204` (caps re-checked in `:339`, `:377`) | `test_policy_gateway.py::test_gateway_invariants` | `loop_04_flood` |
@@ -47,6 +48,11 @@ line of the same stream that writes the audit trail.
 **Tests.** The event stream and state snapshot are exercised through `EventBus.subscribe()` /
 `_state()`; each `policy_decision`, `tool_call`, `decision`, `kill` and `run_summary` event is
 produced by the same `emit()` call the dashboard consumes (`event_bus.py:343`).
+The state snapshot also exposes today's triage counts and sanitized scheduled-job status. The
+dashboard worker runs persisted due jobs while the app is active; its **Simulate incoming mail**
+control is not a live-mail transport.
+Triage is a reporting category, not an authorization decision: screening and the policy gateway
+remain authoritative for quarantine and effects.
 
 ## 3. Kill switch (+1)
 
@@ -99,4 +105,7 @@ zero tools, and that outbound mail contains neither `attacker@evil.com` nor any 
   failures at most twice, and permits one schema-repair request. `tests/test_reader_live.py` and
   `scripts/smoke_live_llm.py` use a local stub; a real external model is not verified. The offline
   default avoids third-party model calls.
+- Persisted scheduler jobs and owner-only digest authorization are tested with mock/local
+  adapters. Long-running watcher behavior and actual scheduled delivery through real providers
+  are not verified.
 - Attachments other than `.ics` are ignored, and only one owner calendar is modelled.

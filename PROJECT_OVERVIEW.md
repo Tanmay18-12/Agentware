@@ -40,6 +40,10 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 - Kill a run mid-flight and require `resume --ack`.
 - Replay a recorded decision, verify hash chains, explain a run.
 - Serve a live dashboard (FastAPI + SSE + one static HTML page).
+- Categorize each valid incoming message for triage counts and owner reporting.
+- Persist and run follow-up jobs: one 24-hour sender nudge, booked-meeting reminder,
+  post-meeting action-item record, and 17:00 owner-time digest.
+- Restrict scheduler mail effects to the original sender/thread or the configured owner address.
 - Run against real open-source providers: **Mailpit** (REST + SMTP), **IMAP/SMTP** servers, and
   **CalDAV** (Radicale). Mock remains the default.
 
@@ -109,12 +113,13 @@ No project import is missing from `pyproject.toml`. No version conflict was repo
 ├── src/meetingpilot/
 │   ├── config.py             # Settings/Prefs dataclasses, env + YAML loading
 │   ├── schemas.py            # all Pydantic models (envelope, intent, action, event…)
-│   ├── event_bus.py          # StateStore (SQLite) + EventBus (hash-chained JSONL + fan-out)
+│   ├── event_bus.py          # SQLite state (including timers/triage) + hash-chained event bus
+│   ├── job_scheduler.py      # persisted sender nudges, meeting reminders, digest, wrap-up
 │   ├── kill_switch.py        # asyncio.Event + .kill file + cancellation watcher
 │   ├── policy_gateway.py     # P1–P10/PX, tool registry, guards, retries, dry-run
 │   ├── orchestrator.py       # 10-stage run, decisions, actions, verify, deferred owner items
 │   ├── cli.py                # argparse commands, provider selection, watch loops
-│   ├── server.py             # FastAPI app + SSE + dashboard state
+│   ├── server.py             # FastAPI app + SSE + dashboard state + scheduler worker
 │   ├── demo_world.py         # deterministic seed: calendar, 7 emails, cassettes
 │   ├── pipeline/
 │   │   ├── ingest.py         # .eml/.json → EmailEnvelope, HTML strip, dedupe
@@ -123,6 +128,7 @@ No project import is missing from `pyproject.toml`. No version conflict was repo
 │   │   ├── reader_llm.py     # live|cassette|stub intent extraction; rule-based fallback
 │   │   ├── validator.py      # duration/attendee/future/horizon/DST validation, tz resolution
 │   │   ├── scheduler.py      # phrase parsing, intervals, grid search, scoring
+│   │   ├── triage.py         # reporting categories/actions; safety remains in pipeline
 │   │   └── composer.py       # deterministic replies + OutputGuard
 │   └── adapters/
 │       ├── base.py           # ProviderError taxonomy + Mail/Calendar protocols
@@ -133,9 +139,9 @@ No project import is missing from `pyproject.toml`. No version conflict was repo
 │       ├── mailpit_mail.py   # Mailpit REST read + SMTP reply
 │       ├── caldav_calendar.py# CalDAV REPORT/PUT/GET + minimal iCalendar codec
 │       └── fault_injector.py # latency/429/500/timeout/malformed/partial proxy
-├── tests/                    # 110 tests (see DEVELOPMENT_GUIDE.md §5)
+├── tests/                    # 173 tests (see DEVELOPMENT_GUIDE.md §5)
 │   ├── helpers.py            # isolated mock world, time tokens, busy seeding
-│   ├── test_policy_gateway.py, test_scheduler_dst.py, test_kill_switch.py
+│   ├── test_policy_gateway.py, test_scheduler_dst.py, test_job_scheduler.py, test_triage.py
 │   ├── test_replay_and_audit.py, test_reader_live.py, test_real_adapters.py
 │   ├── cassettes/*.json      # recorded intents keyed by sha256(message_id)[:16]
 │   └── trap_pack/{cases.json,test_trap_pack.py} + trap_pack_report.json
@@ -154,12 +160,14 @@ flowchart LR
     A[sandbox .eml/.json] --> O
     B[CLI inject] --> O
     C[IMAP / Mailpit polling] --> O
-    D[dashboard inject] --> O
+    D[dashboard simulation] --> O
+    T[watcher / dashboard timer worker] --> S[Persisted job scheduler]
   end
   O[Orchestrator<br/>10 stages] -->|ActionRequest| G[PolicyGateway<br/>P1–P10, PX]
   G -->|ALLOW| M[Mail adapter]
   G -->|ALLOW| K[Calendar adapter]
   G -->|GATE/BLOCK| Q[Lower-risk action or DEFERRED owner item]
+  S -->|gateway-scoped reminder, nudge, digest| G
   O -->|every event| E[EventBus]
   E --> J[(traces/*.jsonl<br/>hash chain)]
   E --> S[(sandbox/meetingpilot.db)]
@@ -258,14 +266,15 @@ Dashboard endpoints (`server.py`): loopback by default; `DASHBOARD_TOKEN` guards
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/` | static dashboard |
-| GET | `/api/state` | runs, totals, deferred items, provider-backed inbox/drafts, outbox mirror, calendar, mode (incl. active providers) |
+| GET | `/api/state` | runs, totals, deferred items, today's triage counts, sanitized scheduled jobs, inbox/drafts, outbox mirror, calendar, mode |
 | GET | `/events` | SSE stream (live events + 10 s pings) |
 | POST | `/api/kill` | trip kill switch |
 | POST | `/api/resume` | clear HALTED (ack implied by endpoint) |
 | POST | `/api/inject` | process a sample name or inline email JSON |
 
 SQLite `sandbox/meetingpilot.db` tables: `events`, `runs`, `idempotency`, `seen_messages`,
-`watch_cursors`, `window_counters`, `totals`, `deferred_items`, `thread_state` (`event_bus.py`).
+`watch_cursors`, `window_counters`, `totals`, `deferred_items`, `thread_state`, `scheduled_jobs`,
+and `triage_records` (`event_bus.py`).
 Mock calendar `sandbox/calendar.db`: `events` (id, title, start/end UTC, attendees, status, agent_tag,
 created_at). Audit: `traces/<run_id>.jsonl` + `<run_id>.context.json` + `traces/index.jsonl`.
 
@@ -279,6 +288,13 @@ events; 15-minute grid; cassette replay.
 automatic booking, restrict sender/attendee domains, set attendee and duration ceilings, require
 specific senders to defer, and disable holding replies. The decision layer selects deferral, while
 P5 repeats booking checks at the gateway boundary.
+
+**Timers and digest:** follow-up work is persisted in SQLite so it survives process restarts.
+The watcher or dashboard worker runs due jobs; new mail cancels a pending sender nudge. A single
+nudge is sent after 24 hours for an unanswered proposal/clarification, booked meetings receive a
+reminder at most 24 hours ahead, and a notes/action-items follow-up is filed at meeting end. The
+daily digest is scheduled at 17:00 in the owner's timezone and can only be sent to the configured
+owner address. Scheduler-only tools are unavailable to the Reader, planner, and normal Act stage.
 
 **Inferred from code** (rationale not written down at the time):
 
@@ -304,6 +320,8 @@ See `PROJECT_STATUS.md` for severity and reproduction. Headlines:
   series once. `TZID` and `DURATION` are decoded for single events.
 - Dashboard reads the active mail/calendar providers for inbox/drafts/calendar; Outbox remains the
   adapters' local `.eml` send mirror. The page has no browser-level test.
+- Scheduled delivery has been verified only with mock/local adapters. Real-provider delivery,
+  long-running watcher behavior, and dashboard browser interaction remain unverified.
 - No auth/TLS on the dashboard; single owner, single process, SQLite, in-process kill switch.
 - Live LLM and real IMAP are tested against stubs/fakes, not against real external services
   (CalDAV and Mailpit were verified against real containers).

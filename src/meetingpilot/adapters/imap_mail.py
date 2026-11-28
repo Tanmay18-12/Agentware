@@ -242,6 +242,16 @@ class ImapMail:
             bcc=bcc,
         )
 
+    async def send_digest(
+        self, job_id: str, to: str, subject: str, body: str
+    ) -> dict[str, Any]:
+        return await self.sender.send(
+            to=to,
+            subject=subject,
+            body=body,
+            thread_id=f"digest-{job_id}",
+        )
+
     async def label(self, message_id: str, label: str) -> dict[str, Any]:
         """Copy into a label folder. Never move or delete: IMAP servers disagree on folders."""
         try:

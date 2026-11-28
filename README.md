@@ -31,14 +31,16 @@ it does **not** verify behavior against a real model provider.
 
 ```
 TRIGGERS                     ORCHESTRATOR (10 stages, deterministic)
-mailbox poll ──► 1 Ingest  2 Prefilter  3 Screen  4 Reader LLM (0 tools)
-CLI inject   ──► 5 Validate  6 Scheduler  7 Decide  8 Act  9 Verify  10 Record
+mailbox watch ─► 1 Ingest  2 Prefilter  3 Screen  4 Reader LLM (0 tools)
+simulate mail ─► 5 Validate  6 Scheduler  7 Decide  8 Act  9 Verify  10 Record
                                      │
                                      ▼
                        POLICY GATEWAY (single choke point, P1–P10)
                           │                    │
                           ▼                    ▼
-                 provider adapters      owner digest (deferred items)
+                 provider adapters      persisted owner digest / follow-up jobs
+
+watch / dashboard worker ──► persisted job scheduler ──► POLICY GATEWAY
 
 every step ──► EVENT BUS ──┬─► hash-chained JSONL audit (traces/)
                            ├─► SQLite state, budgets, idempotency
@@ -67,6 +69,14 @@ use the hash-chained JSONL event traces.
 - **Resumable IMAP polling.** `watch` checkpoints UID and UIDVALIDITY in the local state database,
   processes bounded pages, and advances only after each message has been handled or explicitly
   skipped as duplicate/malformed.
+- **Persisted follow-up jobs.** The watcher and dashboard worker process due local jobs: one
+  24-hour nudge for an unanswered proposal/clarification, a meeting reminder (scheduled up to
+  24 hours before), a post-meeting action-item record, and a daily owner digest at 17:00 in the
+  owner's timezone. New thread mail cancels a pending sender nudge. Digest delivery is restricted
+  to the configured owner address by the policy gateway.
+- **Inbox triage.** Valid incoming mail is categorized for reporting (meeting, question, FYI,
+  newsletter, spam, or suspicious); suspicious mail is quarantined without provider actions.
+  Dashboard state exposes today's category counts and sanitized scheduled-job status.
 - **Live Reader.** Live responses stream as server-sent events, transient HTTP/transport failures
   receive bounded retries, and invalid structured output gets one repair attempt. Cassette remains
   the default for offline judging.
@@ -80,7 +90,7 @@ rule → code → test mapping behind the four safety features.
 meetingpilot seed                     # seed sandbox calendar + sample emails + cassettes
 meetingpilot demo                     # run the full demonstrate script end-to-end
 meetingpilot watch                    # poll sandbox/inbox/ forever
-meetingpilot inject FILE|--text "..."  # drop one email into the pipeline
+meetingpilot inject FILE|--text "..."  # simulate one incoming email through the pipeline
 meetingpilot kill                     # trip the kill switch (also: dashboard button, touch .kill)
 meetingpilot resume --ack             # clear HALTED state, requires explicit acknowledgement
 meetingpilot explain RUN_ID           # human-readable timeline
@@ -104,6 +114,11 @@ meetingpilot serve                    # dashboard + SSE
 make test     # gateway fuzzing, DST scheduler, kill latency, replay/tamper, trap pack,
               # IMAP/SMTP + Mailpit + CalDAV gateway and fault-injection tests
 ```
+
+The persisted job scheduler runs while `meetingpilot watch` or the dashboard server is active.
+The dashboard's **Simulate incoming mail** control is a local test trigger; live mailbox intake
+comes from the configured watcher. Scheduler delivery and real-provider timing have not been
+verified against live recipients.
 
 ## Running against open-source mail and calendar
 

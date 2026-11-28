@@ -104,6 +104,18 @@ class MockMail:
         )
         return {"message_id": path.stem, "path": str(path)}
 
+    async def send_digest(
+        self, job_id: str, to: str, subject: str, body: str
+    ) -> dict[str, Any]:
+        path = self._write_eml(
+            self.settings.outbox_dir,
+            to=to,
+            subject=subject,
+            body=body,
+            thread_id=f"digest-{job_id}",
+        )
+        return {"message_id": path.stem, "path": str(path)}
+
     async def label(self, message_id: str, label: str) -> dict[str, Any]:
         record = {"ts": datetime.now(timezone.utc).isoformat(), "message_id": message_id, "label": label}
         with self._labels.open("a", encoding="utf-8") as handle:

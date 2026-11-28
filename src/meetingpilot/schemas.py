@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Strict(BaseModel):
@@ -123,6 +123,21 @@ class GetOwnEventArgs(Strict):
     event_id: str = Field(min_length=1, max_length=64)
 
 
+class ListEventsArgs(Strict):
+    start_utc: datetime
+    end_utc: datetime
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "ListEventsArgs":
+        if (
+            self.start_utc.tzinfo is None
+            or self.end_utc.tzinfo is None
+            or self.end_utc <= self.start_utc
+        ):
+            raise ValueError("calendar event range must be ordered and timezone-aware")
+        return self
+
+
 class CreateHoldArgs(Strict):
     title: str = Field(min_length=1, max_length=120)
     start_utc: datetime
@@ -159,6 +174,22 @@ class SendReplyArgs(Strict):
     body: str = Field(min_length=1, max_length=4000)
     in_reply_to: str | None = Field(default=None, max_length=320)
     references: str | None = Field(default=None, max_length=1000)
+
+
+class ScheduledSendArgs(Strict):
+    job_id: str = Field(min_length=1, max_length=100)
+    thread_id: str = Field(min_length=1, max_length=320)
+    to: str = Field(min_length=3, max_length=320)
+    subject: str = Field(default="", max_length=300)
+    body: str = Field(min_length=1, max_length=2000)
+    in_reply_to: str | None = Field(default=None, max_length=320)
+
+
+class DigestSendArgs(Strict):
+    job_id: str = Field(min_length=1, max_length=100)
+    to: str = Field(min_length=3, max_length=320)
+    subject: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=4000)
 
 
 class LabelArgs(Strict):

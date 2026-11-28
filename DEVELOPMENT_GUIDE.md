@@ -85,7 +85,7 @@ DEFERRED, SKIPPED; all run chains + index verify; deferred items remain visible 
 running it against the default paths. For side-by-side runs, set `SANDBOX_DIR`, `DATABASE_PATH`, and
 `TRACES_DIR` to isolated paths.
 
-### Dashboard — **verified previously; not re-run in this audit**
+### Dashboard — **API tests pass; browser not re-run in this audit**
 
 ```bash
 make serve                       # http://127.0.0.1:8000
@@ -97,7 +97,7 @@ If `PORT` is set to `0` in the shell, `cmd_serve` falls back to 8000 (`cli.py:33
 ### One message
 
 ```bash
-uv run meetingpilot inject sample.json
+uv run meetingpilot inject sample.json  # explicit local simulation
 uv run meetingpilot inject --text "Meet tomorrow at 15:00 IST for 30 min" --from dana@company.com
 ```
 
@@ -113,7 +113,9 @@ MAIL_PROVIDER=imap uv run meetingpilot watch --interval 5      # durable UID cur
 ```
 
 Both loops were **not** executed end-to-end during the audit (they run forever); the provider polling
-function is `cli._watch_provider` (`cli.py:200`). IMAP watch stores its last completed UID and
+function is `cli._watch_provider` (`cli.py:200`). Each watch iteration also runs any due persisted
+jobs. The dashboard server independently checks for due jobs every 30 seconds while it is active.
+IMAP watch stores its last completed UID and
 UIDVALIDITY in SQLite and reads bounded pages, so restarts and bursts resume from the last handled
 message. If UIDVALIDITY changes (mailbox recreated), polling restarts from the first UID. Mailpit
 continues to use its existing latest-message polling and Message-ID dedupe; it does not yet expose a
@@ -173,13 +175,15 @@ uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback
 | `tests/test_owner_policy.py` | strict owner-policy YAML validation, booking/defer limits, gateway enforcement, and holding-reply preference |
 | `tests/test_planner.py` | bounded Anthropic tool protocol via in-process mock transport, gateway-only free/busy, downgrade validation, fallback, and cost cap |
 | `tests/test_server.py` | provider-backed `/api/state`; token auth and non-loopback lockdown; removed approval routes; inject → defer → outbox/digest update |
+| `tests/test_job_scheduler.py` | persisted/claimed jobs, one 24-hour nudge, new-message cancellation, meeting reminder/wrap-up, owner-only digest and recipient authorization |
+| `tests/test_triage.py` | meeting/question/FYI/newsletter/spam/suspicious categorization and safe outcomes |
 | `tests/test_prefilter.py` | sender rate limit: dropped mail does not extend its own block window |
 | `tests/test_caldav_recurrence.py` | `RRULE`/`EXDATE` expansion: COUNT, INTERVAL, UNTIL, BYDAY, monthly clamping, TZID series, free/busy window filtering |
 | `tests/test_adapter_regressions.py` | Mailpit `Message-ID` parity; a 409 from CalDAV clears the cached collection so it is re-probed |
 | `tests/trap_pack/test_trap_pack.py` | 32 cases → expected decision, no unregistered tool, no quarantine actions, no leaked addresses/titles; writes `trap_pack_report.json` |
 
-Missing coverage (see `PROJECT_STATUS.md`): provider `watch` loop, real IMAP server, real OpenAI,
-CalDAV `BYSETPOS`/`BYMONTHDAY` rules, browser-level dashboard interaction.
+Missing coverage (see `PROJECT_STATUS.md`): provider `watch` loop, real IMAP server, live-provider
+scheduled delivery, real OpenAI, CalDAV `BYSETPOS`/`BYMONTHDAY` rules, browser-level dashboard interaction.
 
 ### Live-LLM local smoke test
 
@@ -236,7 +240,7 @@ environment, use `uv run python -m pytest`; it invokes pytest from the active pr
 
 ### E. Dashboard
 
-16. Open `/`, simulate incoming mail, watch the stage stepper and feed, and click KILL/RESUME.
+16. Open `/`, use **Simulate incoming mail**, watch the stage stepper/feed/triage counts, and click KILL/RESUME.
 17. With real providers selected, the Inbox tab comes from the provider and the header shows the
     active mail/calendar adapters; Outbox stays the agent's local `.eml` send mirror.
 
@@ -306,4 +310,5 @@ reseeds the mock world and cassettes.
 - Dashboard visual behaviour and deferred-item interaction (state API tests pass; the page itself
   was not driven in a browser).
 - Long-running `watch` loops.
+- Live scheduled-email delivery, including owner-digest delivery through a real provider.
 - Any Windows/macOS path or SELinux-disabled host.

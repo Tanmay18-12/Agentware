@@ -81,6 +81,18 @@ class StateStore:
                 CREATE TABLE IF NOT EXISTS thread_state (
                     thread_id TEXT PRIMARY KEY, run_id TEXT, status TEXT, payload TEXT, updated_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, due_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', payload TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, last_error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS scheduled_jobs_due
+                    ON scheduled_jobs(status, due_at);
+                CREATE TABLE IF NOT EXISTS triage_records (
+                    message_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, category TEXT NOT NULL,
+                    action TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -238,6 +250,156 @@ class StateStore:
                 "updated_at=excluded.updated_at",
                 (name, canonical(value), now_iso()),
             )
+
+    def schedule_job(
+        self, job_id: str, kind: str, due_at: str, payload: dict[str, Any]
+    ) -> bool:
+        now = now_iso()
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "INSERT OR IGNORE INTO scheduled_jobs "
+                "(id,kind,due_at,status,payload,attempts,created_at,updated_at) "
+                "VALUES (?,?,?,'pending',?,0,?,?)",
+                (job_id, kind, due_at, canonical(payload), now, now),
+            )
+        return cursor.rowcount == 1
+
+    def list_due_jobs(self, now: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE status='pending' AND due_at<=? "
+                "ORDER BY due_at,id LIMIT ?",
+                (now, limit),
+            ).fetchall()
+        return [self._job_row(row) for row in rows]
+
+    def claim_job(self, job_id: str) -> dict[str, Any] | None:
+        now = now_iso()
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "UPDATE scheduled_jobs SET status='running', attempts=attempts+1, updated_at=? "
+                "WHERE id=? AND status='pending'",
+                (now, job_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = self.conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        return self._job_row(row) if row else None
+
+    def get_scheduled_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        return self._job_row(row) if row else None
+
+    def finish_job(self, job_id: str, status: str, error: str | None = None) -> None:
+        if status not in {"done", "failed", "cancelled"}:
+            raise ValueError(f"invalid terminal scheduled-job status: {status}")
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE scheduled_jobs SET status=?,last_error=?,updated_at=? "
+                "WHERE id=? AND status='running'",
+                (status, error, now_iso(), job_id),
+            )
+
+    def cancel_thread_jobs(
+        self, thread_id: str, kinds: tuple[str, ...] = ()
+    ) -> int:
+        cancelled = 0
+        with self._lock, self.conn:
+            rows = self.conn.execute(
+                "SELECT id,kind,payload FROM scheduled_jobs WHERE status IN ('pending','running')"
+            ).fetchall()
+            for row in rows:
+                if (
+                    json.loads(row["payload"]).get("thread_id") == thread_id
+                    and (not kinds or row["kind"] in kinds)
+                ):
+                    self.conn.execute(
+                        "UPDATE scheduled_jobs SET status='cancelled',last_error='thread received a reply',"
+                        "updated_at=? WHERE id=? AND status IN ('pending','running')",
+                        (now_iso(), row["id"]),
+                    )
+                    cancelled += 1
+        return cancelled
+
+    def list_scheduled_jobs(
+        self, statuses: tuple[str, ...] = (), limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if statuses:
+                placeholders = ",".join("?" for _ in statuses)
+                rows = self.conn.execute(
+                    f"SELECT * FROM scheduled_jobs WHERE status IN ({placeholders}) "
+                    "ORDER BY updated_at DESC,id LIMIT ?",
+                    (*statuses, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM scheduled_jobs ORDER BY updated_at DESC,id LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [self._job_row(row) for row in rows]
+
+    def fail_interrupted_jobs(self, older_than: str) -> int:
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "UPDATE scheduled_jobs SET status='failed',last_error='interrupted before completion',"
+                "updated_at=? WHERE status='running' AND updated_at<?",
+                (now_iso(), older_than),
+            )
+        return cursor.rowcount
+
+    @staticmethod
+    def _job_row(row: sqlite3.Row) -> dict[str, Any]:
+        job = dict(row)
+        job["payload"] = json.loads(job["payload"])
+        return job
+
+    def record_triage(
+        self, message_id: str, run_id: str, category: str, action: str, outcome: str
+    ) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO triage_records "
+                "(message_id,run_id,category,action,outcome,created_at) VALUES (?,?,?,?,?,?)",
+                (message_id, run_id, category, action, outcome, now_iso()),
+            )
+
+    def list_triage(self, start: str, end: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM triage_records WHERE created_at>=? AND created_at<? "
+                "ORDER BY created_at",
+                (start, end),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_thread_states(
+        self, statuses: tuple[str, ...] = (), limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if statuses:
+                placeholders = ",".join("?" for _ in statuses)
+                rows = self.conn.execute(
+                    f"SELECT * FROM thread_state WHERE status IN ({placeholders}) "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (*statuses, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM thread_state ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item["payload"])
+            items.append(item)
+        return items
 
     # -- counters ------------------------------------------------------
     def hit(self, name: str, at: float | None = None) -> None:

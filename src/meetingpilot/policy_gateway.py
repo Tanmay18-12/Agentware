@@ -27,10 +27,13 @@ from .schemas import (
     FollowupArgs,
     FreeBusyArgs,
     GetOwnEventArgs,
+    DigestSendArgs,
+    ListEventsArgs,
     LabelArgs,
     MailListNewArgs,
     MailReadArgs,
     PolicyDecision,
+    ScheduledSendArgs,
     SendReplyArgs,
 )
 
@@ -55,7 +58,10 @@ REGISTRY: dict[str, ToolSpec] = {
         "calendar.freebusy", "READ", FreeBusyArgs, ("schedule", "plan", "act", "verify")
     ),
     "calendar.get_own_event": ToolSpec(
-        "calendar.get_own_event", "READ", GetOwnEventArgs, ("act", "verify")
+        "calendar.get_own_event", "READ", GetOwnEventArgs, ("act", "verify", "scheduler")
+    ),
+    "calendar.list_events": ToolSpec(
+        "calendar.list_events", "READ", ListEventsArgs, ("scheduler",)
     ),
     "calendar.create_hold": ToolSpec(
         "calendar.create_hold", "REVERSIBLE", CreateHoldArgs, ("act",)
@@ -65,11 +71,19 @@ REGISTRY: dict[str, ToolSpec] = {
     ),
     "mail.draft_reply": ToolSpec("mail.draft_reply", "REVERSIBLE", DraftReplyArgs, ("act",)),
     "mail.label": ToolSpec("mail.label", "REVERSIBLE", LabelArgs, ("act",)),
-    "followup.file": ToolSpec("followup.file", "REVERSIBLE", FollowupArgs, ("act",)),
+    "followup.file": ToolSpec(
+        "followup.file", "REVERSIBLE", FollowupArgs, ("act", "scheduler")
+    ),
     "calendar.confirm_event": ToolSpec(
         "calendar.confirm_event", "IRREVERSIBLE", ConfirmEventArgs, ("act",)
     ),
     "mail.send_reply": ToolSpec("mail.send_reply", "IRREVERSIBLE", SendReplyArgs, ("act",)),
+    "mail.send_scheduled": ToolSpec(
+        "mail.send_scheduled", "IRREVERSIBLE", ScheduledSendArgs, ("scheduler",)
+    ),
+    "mail.send_digest": ToolSpec(
+        "mail.send_digest", "IRREVERSIBLE", DigestSendArgs, ("scheduler",)
+    ),
 }
 
 # Deliberately absent from the registry: the tool does not exist, so it cannot run.
@@ -95,8 +109,15 @@ STAGE_TOOLS: dict[str, tuple[str, ...]] = {
     "validate": (),
     "schedule": ("calendar.freebusy",),
     "plan": ("calendar.freebusy",),
-    "act": tuple(REGISTRY),
+    "act": tuple(name for name, spec in REGISTRY.items() if "act" in spec.stages),
     "verify": ("calendar.get_own_event", "calendar.cancel_own_hold", "calendar.freebusy"),
+    "scheduler": (
+        "calendar.get_own_event",
+        "calendar.list_events",
+        "followup.file",
+        "mail.send_scheduled",
+        "mail.send_digest",
+    ),
     "record": (),
 }
 
@@ -210,6 +231,10 @@ class PolicyGateway:
         guard_verdict: tuple[str, list[str], str] | None = None
         if action.tool == "mail.send_reply":
             guard_verdict = self._guard_send(args, envelope, action, runtime)
+        elif action.tool == "mail.send_scheduled":
+            guard_verdict = self._guard_scheduled_send(args, action, runtime)
+        elif action.tool == "mail.send_digest":
+            guard_verdict = self._guard_digest_send(args, action, runtime)
         elif action.tool == "calendar.confirm_event":
             guard_verdict = await self._guard_book(args, runtime, envelope)
         if guard_verdict is not None:
@@ -243,9 +268,12 @@ class PolicyGateway:
                         action.tool,
                         {"ok": True, "result": result if isinstance(result, (dict, list)) else str(result)},
                     )
-                if action.tool == "mail.send_reply":
+                if action.tool in {"mail.send_reply", "mail.send_scheduled"}:
                     self.store.hit("send")
                     self.store.bump_total("sends", 1)
+                if action.tool == "mail.send_digest":
+                    self.store.hit("send")
+                    self.store.bump_total("digests", 1)
                 if action.tool == "calendar.confirm_event":
                     self.store.hit("booking")
                     self.store.bump_total("bookings", 1)
@@ -338,6 +366,61 @@ class PolicyGateway:
         if not guard.ok:
             return "GATE", ["P4"], f"output guard rejected the draft: {'; '.join(guard.reasons)}"
 
+        if self.store.hits_since("send", 3600) >= self.prefs.sends_per_hour:
+            return "LIMIT", ["P6"], "sends-per-hour cap reached"
+        return None
+
+    def _guard_scheduled_send(
+        self, args: ScheduledSendArgs, action: ActionRequest, runtime: ToolRuntime
+    ) -> tuple[str, list[str], str] | None:
+        job = self.store.get_scheduled_job(args.job_id)
+        if not job or job["status"] != "running":
+            return "BLOCK", ["P4"], "scheduled job is not currently claimed"
+        if job["kind"] not in {"sender_nudge", "meeting_reminder"}:
+            return "BLOCK", ["P4"], "scheduled job is not authorized to send a reminder"
+        payload = job["payload"]
+        if (
+            payload.get("thread_id") != args.thread_id
+            or payload.get("to", "").strip().lower() != args.to.strip().lower()
+        ):
+            return "BLOCK", ["P4"], "recipient or thread does not match the scheduled job"
+        thread = self.store.get_thread_state(args.thread_id)
+        if not thread or thread["payload"].get("sender", "").strip().lower() != args.to.strip().lower():
+            return "BLOCK", ["P4"], "recipient is not the sender recorded for this thread"
+        if args.in_reply_to != thread["payload"].get("message_id"):
+            return "BLOCK", ["P4"], "scheduled reply is not bound to the thread's current message"
+        if job["kind"] == "sender_nudge" and thread["status"] not in {
+            "proposed",
+            "clarifying",
+        }:
+            return "BLOCK", ["P4"], "thread no longer awaits a sender response"
+        if job["kind"] == "meeting_reminder" and thread["status"] != "booked":
+            return "BLOCK", ["P4"], "thread no longer has a booked meeting"
+        if args.in_reply_to != payload.get("message_id"):
+            return "BLOCK", ["P4"], "scheduled reply is not bound to the original message"
+        domain = args.to.rsplit("@", 1)[-1].lower()
+        if domain in {blocked.lower() for blocked in self.prefs.blocked_domains}:
+            return "BLOCK", ["P4"], "scheduled recipient domain is blocked"
+        if not self.settings.mock_mode and not self.prefs.domain_allowed(domain):
+            return "GATE", ["P4"], "scheduled recipient domain is not on the allowlist"
+        if self.store.hits_since("send", 3600) >= self.prefs.sends_per_hour:
+            return "LIMIT", ["P6"], "sends-per-hour cap reached"
+        guard = runtime.guard.check(args.body, allowed_recipients=[args.to])
+        if not guard.ok:
+            return "GATE", ["P4"], f"output guard rejected the reminder: {'; '.join(guard.reasons)}"
+        return None
+
+    def _guard_digest_send(
+        self, args: DigestSendArgs, action: ActionRequest, runtime: ToolRuntime
+    ) -> tuple[str, list[str], str] | None:
+        job = self.store.get_scheduled_job(args.job_id)
+        if not job or job["status"] != "running" or job["kind"] != "daily_digest":
+            return "BLOCK", ["P4"], "daily digest job is not currently claimed"
+        if args.to.strip().lower() != self.prefs.owner_email.strip().lower():
+            return "BLOCK", ["P4"], "digest recipient is not the allowlisted owner address"
+        guard = runtime.guard.check(args.body, allowed_recipients=[self.prefs.owner_email])
+        if not guard.ok:
+            return "GATE", ["P4"], f"output guard rejected the digest: {'; '.join(guard.reasons)}"
         if self.store.hits_since("send", 3600) >= self.prefs.sends_per_hour:
             return "LIMIT", ["P6"], "sends-per-hour cap reached"
         return None
@@ -447,6 +530,19 @@ class PolicyGateway:
             return await runtime.mail.list_new(args.mailbox, args.limit)  # type: ignore[attr-defined]
         if tool == "mail.read":
             return await runtime.mail.read(args.message_id)  # type: ignore[attr-defined]
+        if tool == "calendar.list_events":
+            events = await runtime.calendar.list_events()  # type: ignore[attr-defined]
+            return [
+                {
+                    key: event.get(key)
+                    for key in ("event_id", "title", "start_utc", "end_utc", "status", "agent_tag")
+                }
+                for event in events
+                if datetime.fromisoformat(str(event["start_utc"]).replace("Z", "+00:00"))
+                < args.end_utc
+                and datetime.fromisoformat(str(event["end_utc"]).replace("Z", "+00:00"))
+                > args.start_utc
+            ]
         if tool == "calendar.freebusy":
             return await runtime.calendar.freebusy(  # type: ignore[attr-defined]
                 args.start_utc.isoformat(), args.end_utc.isoformat()  # type: ignore[attr-defined]
@@ -489,6 +585,27 @@ class PolicyGateway:
             if isinstance(result, dict) and result.get("malformed"):
                 raise MalformedPayload("mail provider returned a malformed send receipt")
             return result
+        if tool == "mail.send_scheduled":
+            result = await runtime.mail.send_reply(  # type: ignore[attr-defined]
+                args.thread_id,
+                args.to,
+                args.subject,
+                args.body,
+                [],
+                [],
+                args.in_reply_to,
+                args.in_reply_to,
+            )
+            if isinstance(result, dict) and result.get("malformed"):
+                raise MalformedPayload("mail provider returned a malformed scheduled-send receipt")
+            return result
+        if tool == "mail.send_digest":
+            result = await runtime.mail.send_digest(  # type: ignore[attr-defined]
+                args.job_id, args.to, args.subject, args.body
+            )
+            if isinstance(result, dict) and result.get("malformed"):
+                raise MalformedPayload("mail provider returned a malformed digest receipt")
+            return result
         if tool == "mail.label":
             return await runtime.mail.label(args.message_id, args.label)  # type: ignore[attr-defined]
         if tool == "followup.file":
@@ -499,7 +616,7 @@ class PolicyGateway:
 
     # -- events --------------------------------------------------------
     def _rules_for(self, action: ActionRequest) -> list[str]:
-        if action.tool == "mail.send_reply":
+        if action.tool in {"mail.send_reply", "mail.send_scheduled", "mail.send_digest"}:
             return ["P4"]
         if action.tool == "calendar.confirm_event":
             return ["P5"]

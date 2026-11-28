@@ -1,7 +1,8 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Feature claims include specified Phases 2–3 (autonomous deferral and
-> validated owner policy); full-suite, lint, and isolated demo verification passed.
+> Audit date: **2026-11-28**. Specified Phases 1–5 are implemented, tested locally, and committed
+> separately through Phase 4; Phase 5 verification is complete and its changes are being prepared
+> for their separate commit.
 > Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
@@ -35,9 +36,11 @@ CI lives in
 | Deferred owner-attention items; no approval queue or endpoints | COMPLETE | `orchestrator.py`, `server.py`, `event_bus.py` | durable digest state; full suite covers deferral and removed routes |
 | Strict owner policy | COMPLETE | `config.py`, `config/owner_policy.yaml`, `policy_gateway.py` | startup validation, decision-layer fallback, and P5 boundary tests |
 | Bounded planner with deterministic fallback | COMPLETE | `planner.py`, `orchestrator.py`, `policy_gateway.py` | optional Anthropic protocol, one read-only tool, strict action downgrade, cost/timeout limits |
+| Inbox triage categories and persisted counts | COMPLETE | `pipeline/triage.py`, `event_bus.py`, `orchestrator.py` | category/action tests; dashboard state counts; suspicious mail remains zero-tool quarantine |
+| Persisted sender nudges, meeting reminders, wrap-up, daily digest | COMPLETE | `job_scheduler.py`, `event_bus.py`, `policy_gateway.py` | mock scheduler tests cover claiming, cancellation, reminder, wrap-up, owner-only digest; live delivery unverified |
 | Kill switch | COMPLETE | `kill_switch.py` | 4 tests incl. latency <1 s |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
-| Dashboard (SSE, feed, deferred items, inject, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/*` and `/events` require configured token; non-loopback bind fails closed without one; deferred-state API covered in full suite |
+| Dashboard (SSE, feed, triage/jobs, simulate incoming mail, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/state` exposes triage counts and sanitized job summaries; simulation label updated; browser visual check not performed |
 | Mock mail/calendar adapters | COMPLETE | `adapters/mock_*.py` | demo + tests |
 | Mailpit adapter | COMPLETE (verified real) | `adapters/mailpit_mail.py` | read + SMTP reply + PROPOSE confirmed against Mailpit v1.34.0 |
 | IMAP/SMTP adapter | IMPLEMENTED BUT UNVERIFIED (real server) | `adapters/imap_mail.py`, `smtp_mail.py` | fake IMAP/SMTP transport tests only |
@@ -150,7 +153,7 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **163 tests, all passing** (specified Phase 4 full run). Coverage spans the
+Current: **173 tests, all passing** (specified Phase 5 full run). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
 real-adapter protocol stubs, deferred decisions, owner policy, dashboard API, prefiltering,
 concurrency, the 32-case Trap Pack, CalDAV recurrence, adapter regressions, IMAP cursor
@@ -350,5 +353,28 @@ all seven demo runs and the trace index verified.
 **Not verified:** compatibility, latency, pricing, and actual tool-use behavior against Anthropic's
 hosted API. The `$0.01` amount is a preflight reservation, not provider-reported billing.
 
-**Next:** proceed to specified Phase 5 — triggers and digest — in a separate phase commit after
-local verification.
+## 17. Specified Phase 5 update — triggers, triage, and digest
+
+**Change:** added persisted triage records and categories (meeting, question, FYI, newsletter,
+spam, suspicious), plus SQLite-backed scheduled jobs for a one-time 24-hour sender nudge,
+booked-meeting reminder, post-meeting action-item record, and daily owner digest. The mailbox
+watcher and dashboard worker run due jobs; new mail cancels a pending sender nudge. The dashboard
+now labels its custom-message control **Simulate incoming mail** and exposes triage counts plus
+sanitized pending/running/failed job state.
+
+**Decision:** keep scheduled jobs local and deterministic, and route every read/effect through the
+same policy gateway. Scheduler-only tools cannot be used by the Reader, planner, or normal Act stage.
+The daily digest is addressed only to `prefs.owner_email`; scheduled replies are bound to a claimed
+job, original thread, and original sender. Suspicious input is recorded for owner attention without
+a provider label/send action, preserving the zero-tool-call quarantine invariant.
+
+**Verified:** focused Phase 5 tests pass; the full **173-test** suite and `make lint` pass. An
+isolated `make demo` completed all seven outcomes, verified each run chain and the index, and
+confirmed zero tool calls for the quarantined sample. No credentials, real providers, or recipients
+were used.
+
+**Not verified:** long-running watcher behavior, dashboard browser interaction, and actual
+scheduled-email delivery through external providers.
+
+**Next:** proceed to specified Phase 6 — multi-turn threads — after this phase's documentation and
+separate commit are complete.

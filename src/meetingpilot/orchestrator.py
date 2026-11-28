@@ -26,6 +26,7 @@ from .pipeline.prefilter import prefilter
 from .pipeline.reader_llm import ReaderLLM, ReaderUnavailable
 from .pipeline.scheduler import SlotCandidate, compute_slots
 from .pipeline.screen import ScreenResult, risk_flags, screen
+from .pipeline.triage import classify_action, classify_email
 from .pipeline.validator import validate_intent
 from .planner import BoundedPlanner
 from .policy_gateway import AGENT_TAG, GatewayResult, PolicyGateway, ToolRuntime, new_action
@@ -78,6 +79,8 @@ class RunSummary:
     cost_usd: float = 0.0
     tool_calls: int = 0
     errors: list[str] = field(default_factory=list)
+    triage_category: str = "fyi"
+    triage_action: str = "pending"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +96,8 @@ class RunSummary:
             "cost_usd": self.cost_usd,
             "tool_calls": self.tool_calls,
             "errors": self.errors,
+            "triage_category": self.triage_category,
+            "triage_action": self.triage_action,
         }
 
 
@@ -144,7 +149,12 @@ class Orchestrator:
         """Run with the kill switch able to cancel work mid-flight."""
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         self.store.start_run(run_id, envelope.message_id, _now())
-        summary = RunSummary(run_id=run_id, message_id=envelope.message_id, outcome="FAILED")
+        summary = RunSummary(
+            run_id=run_id,
+            message_id=envelope.message_id,
+            outcome="FAILED",
+            triage_category=classify_email(envelope),
+        )
         logger.info("run started", extra={"run_id": run_id, "step_id": "init"})
         self.bus.emit(
             run_id,
@@ -160,6 +170,16 @@ class Orchestrator:
                 "human_interventions": 0,
             },
         )
+        cancelled_jobs = self.store.cancel_thread_jobs(
+            envelope.thread_id, kinds=("sender_nudge",)
+        )
+        if cancelled_jobs:
+            self.bus.emit(
+                run_id,
+                "ingest",
+                "scheduled_jobs_cancelled",
+                {"count": cancelled_jobs, "reason": "new message arrived in thread"},
+            )
 
         task = asyncio.create_task(self._run_stages(run_id, envelope, summary))
         watcher = asyncio.create_task(self.kill.watch(task))
@@ -240,6 +260,17 @@ class Orchestrator:
             )
         finally:
             watcher.cancel()
+            thread = self.store.get_thread_state(envelope.thread_id)
+            if (
+                thread
+                and thread["status"] in {"proposed", "clarifying"}
+                and thread["payload"].get("message_id") != envelope.message_id
+            ):
+                payload = dict(thread["payload"])
+                payload["closed_after_reply"] = envelope.message_id
+                self.store.set_thread_state(
+                    envelope.thread_id, run_id, "closed", payload
+                )
             self._finalize(summary)
         return summary
 
@@ -267,6 +298,35 @@ class Orchestrator:
         self.kill.check()
         pre = prefilter(envelope, self.prefs, self.store)
         if pre.skip:
+            screening = screen(envelope)
+            if screening.quarantine or screening.spoof:
+                self._leave(run_id, 2, "prefilter", "suspicious_override")
+                self._enter(run_id, 3, "screen")
+                self.bus.emit(
+                    run_id,
+                    "screen",
+                    "screened",
+                    {
+                        "injection_score": screening.injection_score,
+                        "flags": list(screening.flags),
+                        "spoof": screening.spoof,
+                    },
+                )
+                summary.triage_category = classify_email(
+                    envelope, screening=screening, prefilter_reason=pre.reason
+                )
+                summary.outcome = "QUARANTINED"
+                summary.decision = "QUARANTINE"
+                summary.reasons.extend(screening.flags or ["suspicious message"])
+                self._record_decision(
+                    run_id, summary, Decision(kind="QUARANTINE", reasons=summary.reasons)
+                )
+                await self._quarantine(run_id, envelope, summary)
+                self._leave(run_id, 3, "screen", "quarantined")
+                return
+            summary.triage_category = classify_email(
+                envelope, prefilter_reason=pre.reason
+            )
             self.bus.emit(run_id, "prefilter", "skipped", {"reason": pre.reason})
             summary.outcome = "SKIPPED"
             summary.decision = "FILE"
@@ -290,10 +350,12 @@ class Orchestrator:
             },
         )
         if screening.quarantine or screening.spoof:
+            summary.triage_category = classify_email(envelope, screening=screening)
             summary.outcome = "QUARANTINED"
             summary.decision = "QUARANTINE"
             summary.reasons.extend(screening.flags or ["injection score above threshold"])
             self._record_decision(run_id, summary, Decision(kind="QUARANTINE", reasons=summary.reasons))
+            await self._quarantine(run_id, envelope, summary)
             self._leave(run_id, 3, "screen", "quarantined")
             return
         self._leave(run_id, 3, "screen")
@@ -334,6 +396,9 @@ class Orchestrator:
             cost_usd=reading.cost_usd,
         )
         intent = reading.intent
+        summary.triage_category = classify_email(
+            envelope, intent=intent, screening=screening
+        )
         self._leave(run_id, 4, "reader_llm")
 
         # ---- 5 validate ----------------------------------------------
@@ -499,6 +564,14 @@ class Orchestrator:
 
         if intent.kind == "not_meeting":
             return Decision(kind="FILE", reasons=["not a meeting request"])
+
+        if intent.kind == "other":
+            if classify_email(envelope, intent=intent) == "question":
+                return Decision(
+                    kind="DEFER",
+                    reasons=["non-meeting question requires owner response"],
+                )
+            return Decision(kind="FILE", reasons=["informational non-meeting email"])
 
         if intent.kind == "cancel":
             return Decision(
@@ -681,24 +754,47 @@ class Orchestrator:
             sent = await self._send(run_id, envelope, summary, intent, subject, body, [slot])
             if sent is None:
                 return
-            await self._act(
-                run_id,
-                "act",
-                "followup.file",
-                {
-                    "thread_id": envelope.thread_id,
-                    "title": f"Follow up on {intent.title}",
-                    "due_date": (slot.start_utc + timedelta(days=1)).date().isoformat(),
-                    "note": "Confirm the meeting happened and capture notes.",
-                },
-                envelope,
-            )
             await self._label(run_id, envelope, "meeting-booked")
+            thread_payload = {
+                "slots": [slot.model_dump(mode="json")],
+                "event_id": event_id,
+                "sender": envelope.from_addr,
+                "message_id": envelope.message_id,
+                "subject": envelope.subject,
+                "title": intent.title,
+                "start_utc": slot.start_utc.isoformat(),
+                "end_utc": slot.end_utc.isoformat(),
+            }
             self.store.set_thread_state(
                 envelope.thread_id,
                 run_id,
                 "booked",
-                {"slots": [slot.model_dump(mode="json")], "event_id": event_id},
+                thread_payload,
+            )
+            now = datetime.now(timezone.utc)
+            reminder_at = max(now, slot.start_utc - timedelta(hours=24))
+            self.store.schedule_job(
+                f"meeting-reminder:{run_id}",
+                "meeting_reminder",
+                reminder_at.astimezone(timezone.utc).isoformat(),
+                {
+                    "thread_id": envelope.thread_id,
+                    "to": envelope.from_addr,
+                    "message_id": envelope.message_id,
+                    "subject": envelope.subject,
+                    "event_id": event_id,
+                },
+            )
+            self.store.schedule_job(
+                f"meeting-wrapup:{run_id}",
+                "meeting_wrapup",
+                slot.end_utc.astimezone(timezone.utc).isoformat(),
+                {
+                    "thread_id": envelope.thread_id,
+                    "event_id": event_id,
+                    "title": intent.title,
+                    "end_utc": slot.end_utc.isoformat(),
+                },
             )
             summary.outcome = "BOOKED"
             return
@@ -719,16 +815,18 @@ class Orchestrator:
         sent = await self._send(run_id, envelope, summary, intent, subject, body, slots)
         if sent is None:
             return
+        thread_payload = {
+            "slots": [slot.model_dump(mode="json") for slot in slots],
+            "event_title": intent.title,
+            "duration_min": intent.duration_min,
+            "sender": envelope.from_addr,
+            "message_id": envelope.message_id,
+            "subject": envelope.subject,
+        }
         self.store.set_thread_state(
-            envelope.thread_id,
-            run_id,
-            "proposed",
-            {
-                "slots": [slot.model_dump(mode="json") for slot in slots],
-                "event_title": intent.title,
-                "duration_min": intent.duration_min,
-            },
+            envelope.thread_id, run_id, "proposed", thread_payload
         )
+        self._schedule_sender_nudge(run_id, envelope)
         await self._label(run_id, envelope, "meeting-proposed")
         summary.outcome = "PROPOSED"
 
@@ -747,14 +845,65 @@ class Orchestrator:
         summary.outcome = "NEEDS_CLARIFICATION"
         summary.decision = "CLARIFY"
         self.store.set_thread_state(
-            envelope.thread_id, run_id, "clarifying", {"question": question or "time/duration"}
+            envelope.thread_id,
+            run_id,
+            "clarifying",
+            {
+                "question": question or "time/duration",
+                "sender": envelope.from_addr,
+                "message_id": envelope.message_id,
+                "subject": envelope.subject,
+            },
         )
+        self._schedule_sender_nudge(run_id, envelope)
 
     async def _act_file(self, run_id: str, envelope: EmailEnvelope, summary: RunSummary) -> None:
         await self._label(run_id, envelope, "not-a-meeting")
         self.bus.emit(run_id, "act", "digest_entry", {"subject": envelope.subject, "from": envelope.from_addr})
         summary.outcome = "FILED"
         summary.decision = "FILE"
+
+    def _schedule_sender_nudge(self, run_id: str, envelope: EmailEnvelope) -> None:
+        received_at = envelope.received_at
+        if received_at.tzinfo is None:
+            received_at = received_at.replace(tzinfo=timezone.utc)
+        due_at = max(
+            datetime.now(timezone.utc),
+            received_at.astimezone(timezone.utc) + timedelta(hours=24),
+        )
+        self.store.schedule_job(
+            f"sender-nudge:{run_id}",
+            "sender_nudge",
+            due_at.isoformat(),
+            {
+                "thread_id": envelope.thread_id,
+                "to": envelope.from_addr,
+                "message_id": envelope.message_id,
+                "subject": envelope.subject,
+            },
+        )
+
+    async def _quarantine(
+        self, run_id: str, envelope: EmailEnvelope, summary: RunSummary
+    ) -> None:
+        item_id = f"quarantine_{uuid.uuid4().hex[:10]}"
+        payload = {
+            "category": "suspicious",
+            "message_id": envelope.message_id,
+            "subject": envelope.subject,
+            "reasons": list(dict.fromkeys(summary.reasons)),
+            "holding_reply_sent": False,
+            "draft_created": False,
+        }
+        self.store.add_deferred_item(
+            item_id, run_id, envelope.thread_id, payload
+        )
+        self.bus.emit(
+            run_id,
+            "screen",
+            "quarantine_digest_item_added",
+            {"deferred_item_id": item_id, "category": "suspicious"},
+        )
 
     async def _defer(
         self,
@@ -1023,6 +1172,15 @@ class Orchestrator:
         summary.human_interventions = 0
         summary.minutes_saved = MINUTES_SAVED.get(summary.outcome, 0.0)
         summary.tool_calls = self.store.run_tool_calls(summary.run_id)
+        run_events = self.store.events(summary.run_id)
+        summary.triage_action = classify_action(summary.outcome, run_events)
+        self.store.record_triage(
+            summary.message_id,
+            summary.run_id,
+            summary.triage_category,
+            summary.triage_action,
+            summary.outcome,
+        )
         self.bus.emit(
             summary.run_id, "record", "run_summary", summary.as_dict()
         )

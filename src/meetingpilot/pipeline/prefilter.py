@@ -24,6 +24,8 @@ def prefilter(envelope: EmailEnvelope, prefs: Prefs, store: StateStore | None = 
             return PrefilterResult(True, f"skipped: {reason}")
     if "no_reply" in envelope.header_flags:
         return PrefilterResult(True, "skipped: no-reply sender")
+    if "spam" in envelope.header_flags or "abuse" in envelope.header_flags:
+        return PrefilterResult(True, "skipped: spam classification")
     if "self_sent" in envelope.header_flags:
         return PrefilterResult(True, "skipped: message from the owner mailbox (loop guard)")
 

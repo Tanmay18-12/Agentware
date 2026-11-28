@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-from datetime import datetime, timezone
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -15,6 +18,9 @@ from fastapi.staticfiles import StaticFiles
 
 from .cli import Services, build_services
 from .config import Settings
+from .job_scheduler import JobScheduler
+
+logger = logging.getLogger(__name__)
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -28,6 +34,18 @@ async def _state(services: Services) -> dict[str, Any]:
     settings = services.settings
     store = services.bus.store
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    owner_tz = ZoneInfo(settings.prefs.owner_tz)
+    local_today = datetime.now(owner_tz).date()
+    day_start = datetime.combine(local_today, datetime.min.time(), tzinfo=owner_tz)
+    day_end = day_start + timedelta(days=1)
+    triage_rows = store.list_triage(
+        day_start.astimezone(timezone.utc).isoformat(),
+        day_end.astimezone(timezone.utc).isoformat(),
+    )
+    triage_counts: dict[str, int] = {}
+    for row in triage_rows:
+        triage_counts[row["category"]] = triage_counts.get(row["category"], 0) + 1
+    jobs = store.list_scheduled_jobs(("pending", "running", "failed"))
     runs = store.list_runs(20)
     return {
         "kill_switch": services.kill.status(),
@@ -43,6 +61,11 @@ async def _state(services: Services) -> dict[str, Any]:
             "human_interventions": sum(int(run.get("human_interventions") or 0) for run in runs),
         },
         "deferred_items": store.list_deferred_items(),
+        "triage_today": triage_counts,
+        "scheduled_jobs": [
+            {key: job[key] for key in ("id", "kind", "due_at", "status")}
+            for job in jobs
+        ],
         "inbox": await _mail_rows_for(services, "inbox"),
         "samples": _listing(settings.sandbox_dir / "inbox_samples"),
         "outbox": _outbox(settings.outbox_dir),
@@ -118,7 +141,36 @@ async def _calendar(services: Services) -> list[dict[str, Any]]:
 
 def create_app(services: Services | None = None, settings: Settings | None = None) -> FastAPI:
     services = services or build_services(settings)
-    app = FastAPI(title="MeetingPilot", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        scheduler = JobScheduler(services)
+        stop = asyncio.Event()
+
+        async def run_scheduler() -> None:
+            while not stop.is_set():
+                if not services.kill.is_triggered():
+                    try:
+                        await scheduler.run_due_jobs()
+                    except Exception:
+                        logger.exception("scheduler iteration failed")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    continue
+
+        task = asyncio.create_task(run_scheduler())
+        try:
+            yield
+        finally:
+            stop.set()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    app = FastAPI(title="MeetingPilot", version="0.1.0", lifespan=lifespan)
     token = (services.settings.dashboard_token or "").strip()
     # An exposed dashboard can send mail and book events: without a token it stays closed.
     locked_down = not token and not is_loopback_host(services.settings.host)

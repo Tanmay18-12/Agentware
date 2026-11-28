@@ -30,6 +30,8 @@ The result is a working hackathon MVP with:
   and filing outcomes.
 - A live browser dashboard for pipeline events, policy decisions, deferred items, and calendar/mail
   state.
+- Persisted triage records, sender nudges, meeting reminders, post-meeting action-item records, and
+  an owner-only daily digest while the watcher or dashboard worker is active.
 - A kill switch and an append-only, hash-chained audit trail.
 - Optional adapters for Mailpit, IMAP/SMTP, and CalDAV.
 
@@ -62,8 +64,10 @@ The dashboard at `http://127.0.0.1:8000` presents:
 - Current mode and provider status, kill-switch state, run count, estimated time saved, and cost.
 - A ten-stage pipeline stepper and live tool/policy event feed.
 - An informational deferred-items list for owner attention; it does not approve or execute actions.
-- Sample requests that can be run, plus inbox, outbox, drafts, and calendar inspectors.
-- An email injection form for triggering a custom request.
+- Today's triage counts and sanitized scheduled-job status, plus inbox, outbox, drafts, and calendar
+  inspectors.
+- Sample requests and a **Simulate incoming mail** form for local testing; live mail arrives through
+  the configured watcher.
 - Kill and acknowledged-resume controls.
 
 The UI is a single static HTML page with vanilla JavaScript; there is no frontend build system.
@@ -71,14 +75,15 @@ The UI is a single static HTML page with vanilla JavaScript; there is no fronten
 ## 3. Architecture at a glance
 
 ```text
-CLI inject ─┐
-Dashboard ──┼──► Orchestrator: fixed, deterministic ten-stage workflow
-Mailbox ────┘                    │
-                                 ├──► Reader LLM (sanitized text, zero tools)
-                                 ├──► Scheduler / validators (Python)
-                                 └──► ActionRequest → PolicyGateway → provider adapter
-                                                │
-Every event ────────────────────────────────────┴──► SQLite + hash-chained JSONL + dashboard SSE
+CLI simulation ─┐
+Dashboard test ──┼──► Orchestrator: fixed, deterministic ten-stage workflow
+Mailbox watcher ─┘                    │
+                                      ├──► Reader LLM (sanitized text, zero tools)
+                                      ├──► Scheduler / validators (Python)
+                                      └──► ActionRequest → PolicyGateway → provider adapter
+                                                     │
+Watcher / dashboard worker ──► persisted job scheduler ┘
+Every event ───────────────────────────────────────────► SQLite + hash-chained JSONL + dashboard SSE
 ```
 
 The high-level data path is:
@@ -147,6 +152,7 @@ The project treats failure modes as first-class product behavior:
 | Kill during a run | Check the kill state around work and tool calls; cancel pending work, record `HALTED`, and require explicit acknowledged resume. |
 | Post-booking mismatch | Read back and verify the booking; compensate by cancelling only the event created by the agent and record the result. |
 | Auditability | Emit decisions and tool outcomes; persist SQLite state and hash-chained JSONL traces; provide explain/replay/verify commands. |
+| Follow-up timing | Persist one 24-hour nudge, booked-meeting reminder, meeting-end action-item record, and 17:00 owner-time digest; gateway checks job/thread/recipient and owner-only digest boundaries. |
 
 ### Required approach for future code changes
 
@@ -201,9 +207,13 @@ In one terminal:
 make serve
 ```
 
-Open `http://127.0.0.1:8000`. Use **Samples → Run** for a known scenario, or fill in the email fields
-and click **Inject email**. Watch the live feed for stage, decision, policy, and tool events; inspect
-deferred owner-attention items, outbox, and calendar to see the result.
+Open `http://127.0.0.1:8000`. Use **Samples → Run** for a known scenario, or use **Simulate incoming
+mail** to test a custom email. Live mailbox intake comes from the configured watcher. Watch the live
+feed for stage, decision, policy, and tool events; inspect triage counts, scheduled jobs, deferred
+owner-attention items, outbox, and calendar to see the result.
+
+The watcher and dashboard worker also process persisted due jobs. Mock tests cover scheduling and
+gateway authorization; no live recipient or real-provider reminder/digest delivery has been tested.
 
 For a one-off terminal trigger instead:
 

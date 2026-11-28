@@ -70,6 +70,21 @@
 - **Verification:** the focused Trap Pack and Phase 2 decision tests pass after the change.
 - **Remaining risk:** sender-authentication metadata quality depends on the configured mail provider.
 
+### 2026-11-28 — Quarantine action risked a provider call
+
+- **Observed:** during the Phase 5 quarantine-path implementation, a provider-backed label action
+  was briefly included for suspicious messages.
+- **Impact:** executing that action would have contradicted the existing Trap Pack invariant that
+  quarantined messages make zero provider/tool calls.
+- **Root cause:** treating provider labeling as a harmless quarantine annotation overlooked the
+  stronger pre-tool boundary already established for suspicious mail.
+- **Resolution:** remove provider labeling from quarantine; record the item only in local owner-
+  attention state.
+- **Verification:** the full test suite passes, and the isolated demo's quarantined sample reports
+  zero tool calls. The Trap Pack continues to assert zero tools for quarantine cases.
+- **Remaining risk:** owner attention for suspicious messages is local state only; no provider-side
+  mailbox label is applied.
+
 Add later issues using this template:
 
 ```text

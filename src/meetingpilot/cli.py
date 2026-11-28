@@ -22,6 +22,7 @@ from .adapters.mock_mail import MockMail
 from .config import Settings
 from .demo_world import reset_runtime, seed
 from .event_bus import EventBus
+from .job_scheduler import JobScheduler
 from .kill_switch import KillSwitch
 from .logging_config import configure_logging
 from .orchestrator import Orchestrator, RunSummary
@@ -179,13 +180,15 @@ def cmd_inject(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
     services = build_services(settings)
+    scheduler = JobScheduler(services)
     if settings.mail_provider != "mock":
-        return _watch_provider(args, services)
+        return _watch_provider(args, services, scheduler)
     processed = settings.sandbox_dir / "processed"
     processed.mkdir(parents=True, exist_ok=True)
     print(f"watching {settings.inbox_dir} (ctrl-c to stop)")
     try:
         while True:
+            asyncio.run(scheduler.run_due_jobs())
             for path in sorted(settings.inbox_dir.glob("*")):
                 if not path.is_file() or path.suffix.lower() not in {".json", ".eml", ".txt"}:
                     continue
@@ -201,7 +204,9 @@ def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-def _watch_provider(args: argparse.Namespace, services: Services) -> int:
+def _watch_provider(
+    args: argparse.Namespace, services: Services, scheduler: JobScheduler
+) -> int:
     settings = services.settings
     ingest = Ingest(settings, services.bus.store)
     list_after = getattr(services.mail, "list_new_after", None)
@@ -213,6 +218,7 @@ def _watch_provider(args: argparse.Namespace, services: Services) -> int:
     print(f"polling {settings.mail_provider} every {args.interval}s (ctrl-c to stop)")
     try:
         while True:
+            asyncio.run(scheduler.run_due_jobs())
             cursor = services.bus.store.get_watch_cursor(cursor_name) if callable(list_after) else None
             items = (
                 asyncio.run(list_after(cursor, limit=50))
@@ -418,7 +424,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("seed", help="seed the mock calendar, sample emails and cassettes")
     sub.add_parser("demo", help="run the offline end-to-end demonstration")
 
-    watch = sub.add_parser("watch", help="poll sandbox/inbox forever")
+    watch = sub.add_parser(
+        "watch", help="poll the mailbox and run due digest/reminder jobs"
+    )
     watch.add_argument("--interval", type=float, default=1.0)
 
     inject = sub.add_parser("inject", help="process one email file or inline text")

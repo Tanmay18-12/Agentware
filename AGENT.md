@@ -18,6 +18,9 @@ side effect.
    are required for the full demo. `scripts/smoke_live_llm.py` tests the live request path with a
    local streaming stub and synthetic input; it does not verify a real external model.
 5. **Kill switch everywhere.** Checked before every LLM call, every tool call and between retries.
+6. **Timers are persisted and policy-gated.** The watcher and dashboard worker run due scheduler
+   jobs from SQLite. Scheduled sends and owner digests use scheduler-only tools through the same
+   gateway; the digest recipient must equal the configured owner address.
 
 ## The 10 stages
 
@@ -32,7 +35,7 @@ side effect.
 | 7 | Decide | code; optional bounded planner | BOOK / PROPOSE / CLARIFY / DEFER / FILE / QUARANTINE | fixed decision on planner failure |
 | 8 | Act | code via gateway | hold → re-check → confirm, reply, label, follow-up | block → safer action or deferred digest item |
 | 9 | Verify | code | read back event, confirm no overlap, compensate if wrong | mismatch → cancel own event + alert |
-| 10 | Record | code | run summary, minutes saved, cost, `human_interventions = 0` | n/a |
+| 10 | Record | code | run summary, triage category/action, minutes saved, cost, `human_interventions = 0` | n/a |
 
 ## Dual-LLM quarantine
 
@@ -54,19 +57,31 @@ side effect.
 |---|---|---|---|
 | `mail.list_new`, `mail.read` | READ | ingest, act | configured mailbox only |
 | `calendar.freebusy` | READ | schedule, act, verify | busy intervals only — never titles or attendees |
-| `calendar.get_own_event` | READ | act, verify | agent-tagged events only |
+| `calendar.get_own_event` | READ | act, verify, scheduler | agent-tagged events only |
+| `calendar.list_events` | READ | scheduler | schedule summary only; titles are sent only to owner digest |
 | `calendar.create_hold` | REVERSIBLE | act | tentative, no invites, agent tag |
 | `calendar.cancel_own_hold` | REVERSIBLE | act, verify | agent-tagged events only |
 | `mail.draft_reply`, `mail.label`, `followup.file` | REVERSIBLE | act | local files |
 | `calendar.confirm_event` | IRREVERSIBLE | act | P5 must pass, otherwise GATE |
 | `mail.send_reply` | IRREVERSIBLE | act | P4 must pass, otherwise GATE |
+| `mail.send_scheduled` | IRREVERSIBLE | scheduler | pending thread and original sender only; P1/P2/P3/P4/P6/P7 apply |
+| `mail.send_digest` | IRREVERSIBLE | scheduler | exact configured owner address only; P1/P2/P3/P4/P6/P7 apply |
 
 **Not registered, therefore not callable:** `mail.delete`, `mail.forward`, `mail.archive_others`,
 `calendar.delete_event`, `calendar.cancel_others`, `calendar.update_others`, `files.delete`,
 `payments.charge`, `shell.exec`. Calling one emits a `policy_violation` event and returns `BLOCK (P2, P10)`.
 
 Stage scoping is enforced too: `reader_llm`, `screen`, `prefilter`, `validate` and `record` have
-**no** tools; `schedule` and the optional `plan` scope have only `calendar.freebusy`.
+**no** tools; `schedule` and the optional `plan` scope have only `calendar.freebusy`. Scheduler-only
+tools are unavailable to `act` and `plan`.
+
+The persisted scheduler sends one nudge 24 hours after an unanswered proposal/clarification, then
+closes that thread; a new message cancels its pending nudge. It schedules a booked-meeting reminder
+24 hours before the meeting (or immediately when already inside that window), files a
+notes/action-items follow-up
+at meeting end, and creates a 17:00 owner-time daily digest. The scheduler checks the kill switch,
+records each job as an auditable run, and surfaces failed jobs for owner attention. Provider delivery
+has only been exercised with local/mock adapters.
 
 The Anthropic planner is off by default. When explicitly enabled it receives only candidate times,
 duration, and the deterministic action; it has one exact-interval `calendar.freebusy` tool call
@@ -101,6 +116,8 @@ startup; the decision layer and P5 both enforce the booking limits.
 | Kill switch mid-run | tasks cancelled, pending work halted, `HALTED` summary | `kill_switch.py:85` |
 | Duplicate delivery | exactly-once effects via P7 + Message-ID dedupe | `event_bus.py`, `test_replay_and_audit.py` |
 | IMAP polling restart or burst | durable UID/UIDVALIDITY cursor; bounded pages advance only after handling | `cli.py`, `adapters/imap_mail.py`, `tests/test_real_adapters.py` |
+| New mail arrives before a sender nudge | cancel pending nudge for that thread; scheduled send rechecks thread state and original sender | `orchestrator.py`, `job_scheduler.py`, `tests/test_job_scheduler.py` |
+| Scheduled action fails or is interrupted | mark job failed and surface it in dashboard state / owner digest; never treat provider failure as success | `job_scheduler.py`, `event_bus.py`, `tests/test_job_scheduler.py` |
 
 ## Data model
 
