@@ -83,6 +83,13 @@ at meeting end, and creates a 17:00 owner-time daily digest. The scheduler check
 records each job as an auditable run, and surfaces failed jobs for owner attention. Provider delivery
 has only been exercised with local/mock adapters.
 
+Thread continuation is bound to the sender recorded in persisted state. “Yes confirmed” accepts the
+first offered slot. A date-only reschedule keeps the existing event's local time and duration and
+may modify only an event with the MeetingPilot ownership tag. The agent rechecks free/busy and reads
+the event back; if verification fails it attempts to restore the prior time. An unverified rollback
+leaves the thread in `rescheduling` for owner review. Foreign events and cancellations are not
+automatically changed.
+
 The Anthropic planner is off by default. When explicitly enabled it receives only candidate times,
 duration, and the deterministic action; it has one exact-interval `calendar.freebusy` tool call
 through `PolicyGateway` and may only retain or lower the deterministic action. It cannot create

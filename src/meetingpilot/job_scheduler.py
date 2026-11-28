@@ -129,7 +129,7 @@ class JobScheduler:
     async def _sender_nudge(self, run_id: str, job: dict[str, Any]) -> None:
         payload = job["payload"]
         thread = self.store.get_thread_state(payload["thread_id"])
-        if not thread or thread["status"] not in {"proposed", "clarifying"}:
+        if not thread or thread["status"] != "awaiting_sender":
             self.bus.emit(run_id, "scheduler", "job_skipped", {"reason": "thread no longer pending"})
             return
         result = await self._execute(
@@ -162,7 +162,7 @@ class JobScheduler:
     ) -> None:
         payload = job["payload"]
         thread = self.store.get_thread_state(payload["thread_id"])
-        if not thread or thread["status"] != "booked":
+        if not thread or thread["status"] != "confirmed":
             self.bus.emit(run_id, "scheduler", "job_skipped", {"reason": "meeting no longer booked"})
             return
         event_result = await self._execute(
@@ -262,9 +262,7 @@ class JobScheduler:
             day_start.astimezone(timezone.utc).isoformat(),
             day_end.astimezone(timezone.utc).isoformat(),
         )
-        pending_threads = self.store.list_thread_states(
-            ("proposed", "clarifying", "awaiting_sender")
-        )
+        pending_threads = self.store.list_thread_states(("awaiting_sender",))
         open_items = self.store.list_deferred_items()
         quarantined = [row for row in triage if row["category"] == "suspicious"]
         tomorrow_rows = [

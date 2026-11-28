@@ -1,8 +1,7 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Specified Phases 1–5 are implemented, tested locally, and committed
-> separately through Phase 4; Phase 5 verification is complete and its changes are being prepared
-> for their separate commit.
+> Audit date: **2026-11-28**. Specified Phases 1–6 are implemented and tested locally; Phases 1–5
+> are committed separately, and Phase 6 verification is complete before its separate commit.
 > Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
@@ -38,6 +37,8 @@ CI lives in
 | Bounded planner with deterministic fallback | COMPLETE | `planner.py`, `orchestrator.py`, `policy_gateway.py` | optional Anthropic protocol, one read-only tool, strict action downgrade, cost/timeout limits |
 | Inbox triage categories and persisted counts | COMPLETE | `pipeline/triage.py`, `event_bus.py`, `orchestrator.py` | category/action tests; dashboard state counts; suspicious mail remains zero-tool quarantine |
 | Persisted sender nudges, meeting reminders, wrap-up, daily digest | COMPLETE | `job_scheduler.py`, `event_bus.py`, `policy_gateway.py` | mock scheduler tests cover claiming, cancellation, reminder, wrap-up, owner-only digest; live delivery unverified |
+| Multi-turn thread lifecycle | COMPLETE | `orchestrator.py`, `event_bus.py` | proposal confirmation, sender-bound continuation, one nudge/close, and status migration covered by `tests/test_thread_lifecycle.py` and scheduler tests |
+| MeetingPilot-owned event rescheduling | COMPLETE | `orchestrator.py`, `policy_gateway.py` | in-place move with ownership check, fresh conflict check, read-back and rollback; foreign events are never changed |
 | Kill switch | COMPLETE | `kill_switch.py` | 4 tests incl. latency <1 s |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
 | Dashboard (SSE, feed, triage/jobs, simulate incoming mail, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/state` exposes triage counts and sanitized job summaries; simulation label updated; browser visual check not performed |
@@ -49,7 +50,7 @@ CI lives in
 | Real-provider `watch` loop | IMAP cursor implemented; full loop unverified | `cli.py`, `adapters/imap_mail.py` | focused UID paging/reset and SQLite persistence tests; no real server loop yet |
 | Trap Pack | COMPLETE | `tests/trap_pack/` | 32/32 pass, report regenerated |
 | Gmail / Google Calendar OAuth | NOT IMPLEMENTED | — | plan COULD; use IMAP/CalDAV |
-| Reschedule/cancel of existing events | NOT IMPLEMENTED (by design) | `orchestrator.py` | defer; never modify a foreign event |
+| Event changes | PARTIAL | `orchestrator.py` | safe reschedule only for a confirmed MeetingPilot-owned event; cancellation and non-owned-event changes are deferred |
 | Attachment parsing (.ics invites) | NOT IMPLEMENTED | `pipeline/ingest.py` | non-`.ics` ignored |
 | Multi-user / shared calendars | NOT IMPLEMENTED | — | single owner |
 | Recurring events (`RRULE`/`EXDATE`) | IMPLEMENTED for free/busy | `caldav_calendar.py` | DAILY/WEEKLY/MONTHLY/YEARLY with `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY` + `EXDATE`; `BYSETPOS`/`BYMONTHDAY` unsupported; `list_events` lists the series once |
@@ -153,11 +154,11 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **173 tests, all passing** (specified Phase 5 full run). Coverage spans the
+Current: **180 tests, all passing** (specified Phase 6 full run). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
 real-adapter protocol stubs, deferred decisions, owner policy, dashboard API, prefiltering,
 concurrency, the 32-case Trap Pack, CalDAV recurrence, adapter regressions, IMAP cursor
-paging/persistence, and bounded planner/tool fallback.
+paging/persistence, bounded planner/tool fallback, and multi-turn thread/reschedule behavior.
 
 Missing coverage, in priority order:
 
@@ -376,5 +377,32 @@ were used.
 **Not verified:** long-running watcher behavior, dashboard browser interaction, and actual
 scheduled-email delivery through external providers.
 
-**Next:** proceed to specified Phase 6 — multi-turn threads — after this phase's documentation and
-separate commit are complete.
+## 18. Specified Phase 6 update — multi-turn threads
+
+**Change:** persisted thread statuses are now `awaiting_sender`, `confirmed`, `rescheduling`, and
+`closed`, with legacy statuses migrated on startup. A sender's affirmative reply to a proposal
+books its first pending option. Confirmed MeetingPilot-owned events can be rescheduled in place;
+date-only requests preserve the existing local time and duration. The move is rechecked for
+ownership and conflicts, read back, and rolled back when verification fails. Sender mismatch,
+foreign events, and unverified rollback state fail closed. Pending nudges are cancelled on a
+matching sender reply; silence still results in a single nudge and closure.
+
+**Decision:** preserve foreign calendar events, even when they are mentioned in an existing thread.
+An event left in `rescheduling` after rollback cannot be changed automatically again and requires
+owner review. Existing confirmed bookings remain intact when a reschedule attempt is deferred.
+
+**Near miss:** the first regression run showed that the exact phrase “Yes confirmed” was not
+recognized by the affirmative-response matcher, leaving a proposal pending. The matcher was
+expanded to accept that phrase and the end-to-end proposal/confirmation test now verifies booking.
+Details are recorded in `FAILURES.md`.
+
+**Verified:** seven new lifecycle tests cover affirmative selection, “Next Friday works better,”
+reply-failure state retention, foreign-event refusal, sender isolation, unverified rollback handling,
+and legacy status migration. The full **180-test** suite and `make lint` pass.
+All verification uses local mock mail/calendar providers; no external provider or recipient was
+contacted.
+
+**Not verified:** rescheduling against a real CalDAV server, live-provider rollback behavior, or
+owner intervention UX for an event whose rollback cannot be verified.
+
+**Next:** proceed to specified Phase 7 — robust kill — with a separate tested commit.

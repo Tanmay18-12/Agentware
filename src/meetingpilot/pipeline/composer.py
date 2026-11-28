@@ -113,6 +113,21 @@ def render_confirmation(
     return subject, body
 
 
+def render_reschedule_confirmation(
+    intent: MeetingIntent, slot: SlotCandidate, prefs: Prefs, meeting_url: str
+) -> tuple[str, str]:
+    tz = ZoneInfo(prefs.owner_tz)
+    subject = f"Updated: {intent.title} — {slot.start_utc.astimezone(tz):%a %d %b, %H:%M}"
+    body = (
+        f"{_greeting(intent)}\n\n"
+        f"I've moved “{intent.title}” to {_fmt(slot, tz)}.\n\n"
+        f"Join link: {meeting_url}\n\n"
+        "If the updated time no longer works, reply to this thread.\n"
+        f"{FOOTER}"
+    )
+    return subject, body
+
+
 def render_proposal(
     intent: MeetingIntent, slots: list[SlotCandidate], prefs: Prefs
 ) -> tuple[str, str]:

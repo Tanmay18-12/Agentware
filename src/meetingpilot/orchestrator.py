@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from .pipeline.composer import (
     render_confirmation,
     render_holding_reply,
     render_proposal,
+    render_reschedule_confirmation,
 )
 from .pipeline.ingest import DuplicateMessage, Ingest, MalformedMessage
 from .pipeline.prefilter import prefilter
@@ -27,15 +29,16 @@ from .pipeline.reader_llm import ReaderLLM, ReaderUnavailable
 from .pipeline.scheduler import SlotCandidate, compute_slots
 from .pipeline.screen import ScreenResult, risk_flags, screen
 from .pipeline.triage import classify_action, classify_email
-from .pipeline.validator import validate_intent
-from .planner import BoundedPlanner
+from .pipeline.validator import resolve_tz, validate_intent
+from .planner import BoundedPlanner, PlannerResult
 from .policy_gateway import AGENT_TAG, GatewayResult, PolicyGateway, ToolRuntime, new_action
-from .schemas import Decision, EmailEnvelope, MeetingIntent
+from .schemas import Decision, EmailEnvelope, MeetingIntent, TimeWindow
 
 logger = logging.getLogger(__name__)
 
 MINUTES_SAVED = {
     "BOOKED": 7.5,
+    "RESCHEDULED": 7.5,
     "PROPOSED": 4.0,
     "NEEDS_CLARIFICATION": 1.5,
     "DEFERRED": 3.0,
@@ -63,6 +66,28 @@ IMMEDIATE_DEFER_RISKS = frozenset(
 AMBIGUITY_REASONS = frozenset(
     {"time_unresolved", "no_date_time", "invalid_time", "timezone_missing"}
 )
+AFFIRMATIVE_REPLY_RE = re.compile(
+    r"^\s*(?:(?:yes|yeah|yep)(?:[\s,]+confirmed)?|confirmed|confirm)[\s.!]*$",
+    re.IGNORECASE,
+)
+RESCHEDULE_REPLY_RE = re.compile(
+    r"\b(?:works?\s+better|would\s+prefer|prefer\s+(?:a\s+)?different\s+time)\b",
+    re.IGNORECASE,
+)
+EXPLICIT_CLOCK_RE = re.compile(
+    r"\b(?:\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm)|noon|midnight)\b", re.IGNORECASE
+)
+
+
+def _as_utc_datetime(value: Any) -> datetime:
+    parsed = (
+        value
+        if isinstance(value, datetime)
+        else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    )
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 @dataclass
@@ -170,17 +195,6 @@ class Orchestrator:
                 "human_interventions": 0,
             },
         )
-        cancelled_jobs = self.store.cancel_thread_jobs(
-            envelope.thread_id, kinds=("sender_nudge",)
-        )
-        if cancelled_jobs:
-            self.bus.emit(
-                run_id,
-                "ingest",
-                "scheduled_jobs_cancelled",
-                {"count": cancelled_jobs, "reason": "new message arrived in thread"},
-            )
-
         task = asyncio.create_task(self._run_stages(run_id, envelope, summary))
         watcher = asyncio.create_task(self.kill.watch(task))
         try:
@@ -263,7 +277,9 @@ class Orchestrator:
             thread = self.store.get_thread_state(envelope.thread_id)
             if (
                 thread
-                and thread["status"] in {"proposed", "clarifying"}
+                and thread["status"] == "awaiting_sender"
+                and thread["payload"].get("sender", "").strip().lower()
+                == envelope.from_addr.strip().lower()
                 and thread["payload"].get("message_id") != envelope.message_id
             ):
                 payload = dict(thread["payload"])
@@ -360,6 +376,24 @@ class Orchestrator:
             return
         self._leave(run_id, 3, "screen")
 
+        thread = self.store.get_thread_state(envelope.thread_id)
+        thread_sender_matches = bool(
+            thread
+            and thread["payload"].get("sender", "").strip().lower()
+            == envelope.from_addr.strip().lower()
+        )
+        if thread_sender_matches:
+            cancelled_jobs = self.store.cancel_thread_jobs(
+                envelope.thread_id, kinds=("sender_nudge",)
+            )
+            if cancelled_jobs:
+                self.bus.emit(
+                    run_id,
+                    "ingest",
+                    "scheduled_jobs_cancelled",
+                    {"count": cancelled_jobs, "reason": "new message arrived in thread"},
+                )
+
         # ---- 4 reader LLM (zero tools) -------------------------------
         self._enter(run_id, 4, "reader_llm")
         self.kill.check()
@@ -395,7 +429,8 @@ class Orchestrator:
             },
             cost_usd=reading.cost_usd,
         )
-        intent = reading.intent
+        resume_state = thread if thread_sender_matches else None
+        intent = self._resume_thread_intent(envelope, reading.intent, resume_state)
         summary.triage_category = classify_email(
             envelope, intent=intent, screening=screening
         )
@@ -480,14 +515,28 @@ class Orchestrator:
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             self.store.bump_total(f"cost:{today}", amount_usd)
 
-        planner_result = await self.planner.refine(
-            run_id,
-            envelope,
-            intent,
-            decision,
-            reserve_cost=reserve_planner_cost,
-            current_cost_usd=summary.cost_usd,
-        )
+        current_thread = self.store.get_thread_state(envelope.thread_id)
+        if current_thread and current_thread["status"] in {
+            "awaiting_sender",
+            "confirmed",
+            "rescheduling",
+        }:
+            planner_result = PlannerResult()
+            self.bus.emit(
+                run_id,
+                "decide",
+                "planner_skipped",
+                {"reason": "thread continuation uses persisted deterministic state"},
+            )
+        else:
+            planner_result = await self.planner.refine(
+                run_id,
+                envelope,
+                intent,
+                decision,
+                reserve_cost=reserve_planner_cost,
+                current_cost_usd=summary.cost_usd,
+            )
         if planner_result.fallback_reason:
             logger.warning(
                 "bounded planner fell back to the fixed decision",
@@ -541,7 +590,18 @@ class Orchestrator:
         # ---- 9 verify ------------------------------------------------
         if decision.kind == "BOOK" and summary.booking:
             self._enter(run_id, 9, "verify")
-            await self._verify_booking(run_id, envelope, summary)
+            if intent.kind == "reschedule":
+                self.bus.emit(
+                    run_id,
+                    "verify",
+                    "reschedule_verified",
+                    {
+                        "event_id": summary.booking["event_id"],
+                        "start_utc": summary.booking["start_utc"],
+                    },
+                )
+            else:
+                await self._verify_booking(run_id, envelope, summary)
             self._leave(run_id, 9, "verify", summary.outcome.lower())
 
     # ==================================================================
@@ -561,6 +621,18 @@ class Orchestrator:
             return Decision(kind="QUARANTINE", reasons=["injection suspected"])
 
         thread = self.store.get_thread_state(envelope.thread_id)
+        if thread and (
+            not thread["payload"].get("sender")
+            or thread["payload"]["sender"].strip().lower()
+            != envelope.from_addr.strip().lower()
+        ):
+            return Decision(kind="FILE", reasons=["sender does not match the stored thread participant"])
+
+        if thread and thread["status"] == "rescheduling":
+            return Decision(
+                kind="DEFER",
+                reasons=["previous reschedule could not be verified; owner review is required"],
+            )
 
         if intent.kind == "not_meeting":
             return Decision(kind="FILE", reasons=["not a meeting request"])
@@ -579,11 +651,13 @@ class Orchestrator:
                 reasons=["cancellation requested: the agent cannot safely edit existing events"],
             )
 
-        if intent.kind == "reschedule" and not (thread and thread["status"] == "booked"):
+        if intent.kind == "reschedule" and not (
+            thread and thread["status"] == "confirmed"
+        ):
             return Decision(kind="DEFER", reasons=["reschedule target is not a known agent-owned event"])
 
         if intent.kind == "slot_selection":
-            if thread and thread["status"] == "proposed":
+            if thread and thread["status"] == "awaiting_sender":
                 chosen = intent.selected_slot
                 pending = thread["payload"].get("slots", [])
                 if chosen is not None and 0 <= chosen < len(pending):
@@ -596,11 +670,11 @@ class Orchestrator:
                 return Decision(kind="CLARIFY", reasons=["selected option not understood"])
             return Decision(kind="CLARIFY", reasons=["slot selection without a pending proposal"])
 
-        if thread and thread["status"] == "proposed" and intent.kind == "meeting_request":
-            # A reply in a proposed thread that is not a selection: keep negotiating, never double-book.
+        if thread and thread["status"] == "awaiting_sender" and intent.kind == "meeting_request":
+            # A reply in a pending thread that is not a selection stays in that negotiation.
             return Decision(
                 kind="PROPOSE",
-                reasons=["thread already has a pending proposal"],
+                reasons=["thread is awaiting a sender response"],
                 slots=slots[: self.prefs.max_proposals],
             )
 
@@ -633,6 +707,19 @@ class Orchestrator:
         if not slots:
             return Decision(kind="DEFER", reasons=["no conflict-free slot inside the policy"])
 
+        if intent.kind == "reschedule":
+            exact = self._exact_requested_start(intent)
+            if exact is None or slots[0].start_utc != exact:
+                return Decision(
+                    kind="DEFER",
+                    reasons=["requested reschedule time is unavailable; existing event was not changed"],
+                )
+            return Decision(
+                kind="BOOK",
+                reasons=["reschedule the agent-owned event to the requested slot"],
+                slots=[slots[0]],
+            )
+
         exact = self._exact_requested_start(intent)
         if exact is not None:
             if slots[0].start_utc == exact:
@@ -644,6 +731,91 @@ class Orchestrator:
             )
 
         return Decision(kind="BOOK", reasons=["conflict-free slot found"], slots=[slots[0]])
+
+    def _resume_thread_intent(
+        self,
+        envelope: EmailEnvelope,
+        intent: MeetingIntent,
+        thread: dict[str, Any] | None,
+    ) -> MeetingIntent:
+        if not thread:
+            return intent
+        payload = thread["payload"]
+        if (
+            thread["status"] == "awaiting_sender"
+            and payload.get("slots")
+            and AFFIRMATIVE_REPLY_RE.fullmatch(envelope.body_text)
+        ):
+            return intent.model_copy(
+                update={
+                    "kind": "slot_selection",
+                    "selected_slot": 0,
+                    "title": payload.get("event_title") or intent.title,
+                    "duration_min": payload.get("duration_min", intent.duration_min),
+                    "windows": [],
+                    "ambiguity": [],
+                }
+            )
+
+        if (
+            thread["status"] == "confirmed"
+            and AFFIRMATIVE_REPLY_RE.fullmatch(envelope.body_text)
+        ):
+            return intent.model_copy(
+                update={"kind": "not_meeting", "windows": [], "ambiguity": []}
+            )
+
+        is_reschedule = intent.kind == "reschedule" or bool(
+            RESCHEDULE_REPLY_RE.search(envelope.body_text)
+        )
+        if intent.kind == "meeting_request" and intent.windows:
+            is_reschedule = True
+        if thread["status"] != "confirmed" or not is_reschedule:
+            return intent
+
+        start_raw = payload.get("start_utc")
+        end_raw = payload.get("end_utc")
+        if not start_raw or not end_raw:
+            return intent
+        old_start = _as_utc_datetime(start_raw)
+        old_end = _as_utc_datetime(end_raw)
+        duration_min = max(1, int((old_end - old_start).total_seconds() // 60))
+        windows = intent.windows
+        if (
+            windows
+            and windows[0].start_iso
+            and not EXPLICIT_CLOCK_RE.search(windows[0].raw_phrase)
+        ):
+            window = windows[0]
+            tz = resolve_tz(window.tz, self.prefs.owner_tz)
+            requested_start = _as_utc_datetime(window.start_iso).astimezone(tz)
+            existing_start = old_start.astimezone(tz)
+            start = datetime.combine(
+                requested_start.date(), existing_start.timetz().replace(tzinfo=None), tzinfo=tz
+            )
+            end = start.astimezone(timezone.utc) + timedelta(minutes=duration_min)
+            windows = [
+                window.model_copy(
+                    update={
+                        "start_iso": start.isoformat(),
+                        "end_iso": end.isoformat(),
+                        "flexibility": "exact",
+                    }
+                )
+            ]
+        return intent.model_copy(
+            update={
+                "kind": "reschedule",
+                "title": payload.get("title") or intent.title,
+                "duration_min": duration_min,
+                "windows": windows,
+                "ambiguity": [
+                    item
+                    for item in intent.ambiguity
+                    if item not in {"timezone_missing", "no_date_time"}
+                ],
+            }
+        )
 
     def _exact_requested_start(self, intent: MeetingIntent) -> datetime | None:
         for window in intent.windows:
@@ -668,6 +840,10 @@ class Orchestrator:
         summary: RunSummary,
     ) -> None:
         candidates = list(decision.slots)
+        if intent.kind == "reschedule":
+            await self._act_reschedule(run_id, envelope, intent, candidates, summary)
+            return
+
         for attempt, slot in enumerate(candidates[:3]):
             hold = await self._act(
                 run_id,
@@ -751,10 +927,6 @@ class Orchestrator:
                 "title": intent.title,
                 "meeting_url": meeting_url,
             }
-            sent = await self._send(run_id, envelope, summary, intent, subject, body, [slot])
-            if sent is None:
-                return
-            await self._label(run_id, envelope, "meeting-booked")
             thread_payload = {
                 "slots": [slot.model_dump(mode="json")],
                 "event_id": event_id,
@@ -762,45 +934,299 @@ class Orchestrator:
                 "message_id": envelope.message_id,
                 "subject": envelope.subject,
                 "title": intent.title,
+                "duration_min": intent.duration_min,
+                "meeting_url": meeting_url,
                 "start_utc": slot.start_utc.isoformat(),
                 "end_utc": slot.end_utc.isoformat(),
             }
             self.store.set_thread_state(
                 envelope.thread_id,
                 run_id,
-                "booked",
+                "confirmed",
                 thread_payload,
             )
-            now = datetime.now(timezone.utc)
-            reminder_at = max(now, slot.start_utc - timedelta(hours=24))
-            self.store.schedule_job(
-                f"meeting-reminder:{run_id}",
-                "meeting_reminder",
-                reminder_at.astimezone(timezone.utc).isoformat(),
-                {
-                    "thread_id": envelope.thread_id,
-                    "to": envelope.from_addr,
-                    "message_id": envelope.message_id,
-                    "subject": envelope.subject,
-                    "event_id": event_id,
-                },
+            self._schedule_meeting_followups(
+                run_id, envelope, event_id, intent.title, slot
             )
-            self.store.schedule_job(
-                f"meeting-wrapup:{run_id}",
-                "meeting_wrapup",
-                slot.end_utc.astimezone(timezone.utc).isoformat(),
-                {
-                    "thread_id": envelope.thread_id,
-                    "event_id": event_id,
-                    "title": intent.title,
-                    "end_utc": slot.end_utc.isoformat(),
-                },
-            )
+            sent = await self._send(run_id, envelope, summary, intent, subject, body, [slot])
+            if sent is None:
+                return
+            await self._label(run_id, envelope, "meeting-booked")
             summary.outcome = "BOOKED"
             return
 
         summary.reasons.append("no hold could be confirmed after re-checks")
         await self._defer(run_id, envelope, summary, summary.reasons)
+
+    async def _act_reschedule(
+        self,
+        run_id: str,
+        envelope: EmailEnvelope,
+        intent: MeetingIntent,
+        candidates: list[SlotCandidate],
+        summary: RunSummary,
+    ) -> None:
+        thread = self.store.get_thread_state(envelope.thread_id)
+        if (
+            not thread
+            or thread["status"] != "confirmed"
+            or not candidates
+            or not thread["payload"].get("event_id")
+        ):
+            await self._defer(
+                run_id,
+                envelope,
+                summary,
+                ["reschedule requires a confirmed MeetingPilot event"],
+                send_holding_reply=False,
+            )
+            return
+
+        payload = dict(thread["payload"])
+        if payload.get("sender", "").strip().lower() != envelope.from_addr.strip().lower():
+            await self._defer(
+                run_id,
+                envelope,
+                summary,
+                ["sender does not match the confirmed thread participant"],
+                send_holding_reply=False,
+            )
+            return
+
+        event_id = str(payload["event_id"])
+        event_result = await self._act(
+            run_id, "act", "calendar.get_own_event", {"event_id": event_id}, envelope, fresh=True
+        )
+        event = event_result.result if event_result.allowed and event_result.executed else None
+        if (
+            not event
+            or event.get("status") != "confirmed"
+            or event.get("agent_tag") != AGENT_TAG
+        ):
+            await self._defer(
+                run_id,
+                envelope,
+                summary,
+                ["reschedule target is not a confirmed MeetingPilot-owned event"],
+                send_holding_reply=False,
+            )
+            return
+
+        old_start = _as_utc_datetime(event["start_utc"])
+        old_end = _as_utc_datetime(event["end_utc"])
+        attendees = list(event.get("attendees") or [])
+        slot = candidates[0]
+        if (
+            intent.windows
+            and intent.windows[0].start_iso
+            and not EXPLICIT_CLOCK_RE.search(intent.windows[0].raw_phrase)
+        ):
+            tz = resolve_tz(intent.windows[0].tz, self.prefs.owner_tz)
+            target_date = slot.start_utc.astimezone(tz).date()
+            current_local_start = old_start.astimezone(tz)
+            adjusted_start = datetime.combine(
+                target_date,
+                current_local_start.timetz().replace(tzinfo=None),
+                tzinfo=tz,
+            )
+            duration = old_end - old_start
+            adjusted_start_utc = adjusted_start.astimezone(timezone.utc)
+            slot = SlotCandidate(
+                start_utc=adjusted_start_utc,
+                end_utc=adjusted_start_utc + duration,
+                score=slot.score,
+                reasons=slot.reasons,
+            )
+        rescheduling_payload = {
+            **payload,
+            "previous_start_utc": old_start.isoformat(),
+            "previous_end_utc": old_end.isoformat(),
+            "pending_start_utc": slot.start_utc.isoformat(),
+        }
+        self.store.set_thread_state(
+            envelope.thread_id, run_id, "rescheduling", rescheduling_payload
+        )
+        changed = await self._act(
+            run_id,
+            "act",
+            "calendar.confirm_event",
+            {
+                "event_id": event_id,
+                "start_utc": slot.start_utc.isoformat(),
+                "end_utc": slot.end_utc.isoformat(),
+                "attendees": attendees,
+                "agent_tag": AGENT_TAG,
+            },
+            envelope,
+        )
+        if not changed.allowed or not changed.executed:
+            await self._defer(
+                run_id,
+                envelope,
+                summary,
+                [f"reschedule was not applied: {changed.decision.explanation}"],
+                send_holding_reply=False,
+            )
+            self.store.set_thread_state(envelope.thread_id, run_id, "confirmed", payload)
+            return
+
+        read_back = await self._act(
+            run_id, "act", "calendar.get_own_event", {"event_id": event_id}, envelope, fresh=True
+        )
+        busy = await self._act(
+            run_id,
+            "act",
+            "calendar.freebusy",
+            {"start_utc": slot.start_utc.isoformat(), "end_utc": slot.end_utc.isoformat()},
+            envelope,
+            fresh=True,
+        )
+        moved = read_back.result if read_back.allowed and read_back.executed else None
+        problems: list[str] = []
+        if not moved or moved.get("status") != "confirmed":
+            problems.append("rescheduled event could not be read back as confirmed")
+        elif (
+            moved.get("agent_tag") != AGENT_TAG
+            or _as_utc_datetime(moved["start_utc"]) != slot.start_utc.astimezone(timezone.utc)
+            or _as_utc_datetime(moved["end_utc"]) != slot.end_utc.astimezone(timezone.utc)
+        ):
+            problems.append("rescheduled event does not match the requested slot")
+        if not busy.allowed or not busy.executed:
+            problems.append("rescheduled slot could not be checked for conflicts")
+        elif any(
+            interval.get("event_id") != event_id
+            and _as_utc_datetime(interval["start_utc"]) < slot.end_utc
+            and _as_utc_datetime(interval["end_utc"]) > slot.start_utc
+            for interval in busy.result or []
+        ):
+            problems.append("overlap detected after rescheduling")
+
+        if problems:
+            rollback = await self._act(
+                run_id,
+                "act",
+                "calendar.confirm_event",
+                {
+                    "event_id": event_id,
+                    "start_utc": old_start.isoformat(),
+                    "end_utc": old_end.isoformat(),
+                    "attendees": attendees,
+                    "agent_tag": AGENT_TAG,
+                },
+                envelope,
+            )
+            restored = False
+            if rollback.allowed and rollback.executed:
+                rollback_read = await self._act(
+                    run_id,
+                    "act",
+                    "calendar.get_own_event",
+                    {"event_id": event_id},
+                    envelope,
+                    fresh=True,
+                )
+                restored_event = (
+                    rollback_read.result
+                    if rollback_read.allowed and rollback_read.executed
+                    else None
+                )
+                restored = bool(
+                    restored_event
+                    and restored_event.get("status") == "confirmed"
+                    and restored_event.get("agent_tag") == AGENT_TAG
+                    and _as_utc_datetime(restored_event["start_utc"]) == old_start
+                    and _as_utc_datetime(restored_event["end_utc"]) == old_end
+                )
+            await self._defer(
+                run_id,
+                envelope,
+                summary,
+                problems + ([] if restored else ["original event restoration is unverified"]),
+                send_holding_reply=False,
+            )
+            self.store.set_thread_state(
+                envelope.thread_id,
+                run_id,
+                "confirmed" if restored else "rescheduling",
+                payload if restored else rescheduling_payload,
+            )
+            self.bus.emit(
+                run_id,
+                "verify",
+                "reschedule_verification_failed",
+                {"event_id": event_id, "problems": problems, "restored": restored},
+            )
+            return
+
+        new_payload = {
+            **payload,
+            "message_id": envelope.message_id,
+            "subject": envelope.subject,
+            "title": event.get("title") or payload.get("title") or intent.title,
+            "duration_min": int((slot.end_utc - slot.start_utc).total_seconds() // 60),
+            "start_utc": slot.start_utc.isoformat(),
+            "end_utc": slot.end_utc.isoformat(),
+            "slots": [slot.model_dump(mode="json")],
+        }
+        self.store.cancel_thread_jobs(
+            envelope.thread_id, kinds=("meeting_reminder", "meeting_wrapup")
+        )
+        self.store.set_thread_state(envelope.thread_id, run_id, "confirmed", new_payload)
+        self._schedule_meeting_followups(
+            run_id, envelope, event_id, new_payload["title"], slot
+        )
+
+        meeting_url = payload.get("meeting_url") or (
+            f"{self.prefs.meeting_url_prefix.rstrip('/')}/{thread['run_id'] or run_id}"
+        )
+        summary.booking = {
+            "event_id": event_id,
+            "start_utc": slot.start_utc.isoformat(),
+            "end_utc": slot.end_utc.isoformat(),
+            "title": new_payload["title"],
+            "meeting_url": meeting_url,
+        }
+        subject, body = render_reschedule_confirmation(intent, slot, self.prefs, meeting_url)
+        sent = await self._send(run_id, envelope, summary, intent, subject, body, [slot])
+        if sent is None:
+            self.store.set_thread_state(envelope.thread_id, run_id, "confirmed", new_payload)
+            return
+        await self._label(run_id, envelope, "meeting-rescheduled")
+        summary.outcome = "RESCHEDULED"
+
+    def _schedule_meeting_followups(
+        self,
+        run_id: str,
+        envelope: EmailEnvelope,
+        event_id: str,
+        title: str,
+        slot: SlotCandidate,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        reminder_at = max(now, slot.start_utc - timedelta(hours=24))
+        self.store.schedule_job(
+            f"meeting-reminder:{run_id}",
+            "meeting_reminder",
+            reminder_at.isoformat(),
+            {
+                "thread_id": envelope.thread_id,
+                "to": envelope.from_addr,
+                "message_id": envelope.message_id,
+                "subject": envelope.subject,
+                "event_id": event_id,
+            },
+        )
+        self.store.schedule_job(
+            f"meeting-wrapup:{run_id}",
+            "meeting_wrapup",
+            slot.end_utc.astimezone(timezone.utc).isoformat(),
+            {
+                "thread_id": envelope.thread_id,
+                "event_id": event_id,
+                "title": title,
+                "end_utc": slot.end_utc.isoformat(),
+            },
+        )
 
     async def _act_propose(
         self,
@@ -824,7 +1250,7 @@ class Orchestrator:
             "subject": envelope.subject,
         }
         self.store.set_thread_state(
-            envelope.thread_id, run_id, "proposed", thread_payload
+            envelope.thread_id, run_id, "awaiting_sender", thread_payload
         )
         self._schedule_sender_nudge(run_id, envelope)
         await self._label(run_id, envelope, "meeting-proposed")
@@ -844,18 +1270,26 @@ class Orchestrator:
             return
         summary.outcome = "NEEDS_CLARIFICATION"
         summary.decision = "CLARIFY"
+        previous = self.store.get_thread_state(envelope.thread_id)
+        payload = {
+            "question": question or "time/duration",
+            "sender": envelope.from_addr,
+            "message_id": envelope.message_id,
+            "subject": envelope.subject,
+        }
+        if previous and previous["status"] == "confirmed":
+            payload = {**previous["payload"], "pending_question": payload["question"]}
+            status = "confirmed"
+        else:
+            status = "awaiting_sender"
         self.store.set_thread_state(
             envelope.thread_id,
             run_id,
-            "clarifying",
-            {
-                "question": question or "time/duration",
-                "sender": envelope.from_addr,
-                "message_id": envelope.message_id,
-                "subject": envelope.subject,
-            },
+            status,
+            payload,
         )
-        self._schedule_sender_nudge(run_id, envelope)
+        if status == "awaiting_sender":
+            self._schedule_sender_nudge(run_id, envelope)
 
     async def _act_file(self, run_id: str, envelope: EmailEnvelope, summary: RunSummary) -> None:
         await self._label(run_id, envelope, "not-a-meeting")
@@ -924,9 +1358,26 @@ class Orchestrator:
             "draft_created": False,
         }
         self.store.add_deferred_item(item_id, run_id, envelope.thread_id, payload)
-        self.store.set_thread_state(
-            envelope.thread_id, run_id, "deferred", {"deferred_item_id": item_id, "reasons": payload["reasons"]}
+        previous = self.store.get_thread_state(envelope.thread_id)
+        previous_sender_matches = bool(
+            previous
+            and previous["payload"].get("sender", "").strip().lower()
+            == envelope.from_addr.strip().lower()
         )
+        preserve_thread_state = bool(
+            previous
+            and (
+                previous["status"] in {"confirmed", "rescheduling"}
+                or (previous["status"] == "awaiting_sender" and not previous_sender_matches)
+            )
+        )
+        if not preserve_thread_state:
+            self.store.set_thread_state(
+                envelope.thread_id,
+                run_id,
+                "closed",
+                {"deferred_item_id": item_id, "reasons": payload["reasons"]},
+            )
         self.bus.emit(
             run_id,
             "act",

@@ -57,7 +57,7 @@ CANCEL_RE = re.compile(
     r"\b(cancel|call(?:ed)? off|no longer needed|stand down|delete|remove)\b", re.IGNORECASE
 )
 RESCHEDULE_RE = re.compile(
-    r"\b(reschedul\w*|move|push|postpone|different time)\b", re.IGNORECASE
+    r"\b(reschedul\w*|move|push|postpone|different time|works better)\b", re.IGNORECASE
 )
 INVALID_CLOCK_RE = re.compile(r"\b(2[4-9]|3\d):[0-5]\d\b")
 SLOT_SELECT_RE = re.compile(r"\b(?:option|choice|slot|number)\s*([1-9])\b|\btake\s+([1-9])\b", re.IGNORECASE)

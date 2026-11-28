@@ -14,6 +14,8 @@ from typing import Any
 from .config import Settings
 from .schemas import RunEvent
 
+THREAD_STATUSES = frozenset({"awaiting_sender", "confirmed", "rescheduling", "closed"})
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -94,6 +96,13 @@ class StateStore:
                     action TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL
                 );
                 """
+            )
+            self.conn.execute(
+                "UPDATE thread_state SET status = CASE status "
+                "WHEN 'proposed' THEN 'awaiting_sender' "
+                "WHEN 'clarifying' THEN 'awaiting_sender' "
+                "WHEN 'booked' THEN 'confirmed' "
+                "WHEN 'deferred' THEN 'closed' ELSE status END"
             )
 
     # -- events --------------------------------------------------------
@@ -477,6 +486,8 @@ class StateStore:
 
     # -- thread state --------------------------------------------------
     def set_thread_state(self, thread_id: str, run_id: str, status: str, payload: dict[str, Any]) -> None:
+        if status not in THREAD_STATUSES:
+            raise ValueError(f"invalid thread status: {status}")
         with self._lock, self.conn:
             self.conn.execute(
                 "INSERT OR REPLACE INTO thread_state (thread_id, run_id, status, payload, updated_at)"

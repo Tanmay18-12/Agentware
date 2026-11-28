@@ -85,6 +85,65 @@
 - **Remaining risk:** owner attention for suspicious messages is local state only; no provider-side
   mailbox label is applied.
 
+### 2026-11-28 — “Yes confirmed” did not accept a proposed slot
+
+- **Observed:** the first Phase 6 end-to-end confirmation test left a proposal in `PROPOSED` after
+  the sender replied with the exact phrase “Yes confirmed.”
+- **Impact:** a normal affirmative reply could fail to resume a pending proposal and would not book
+  the selected option.
+- **Root cause:** the affirmative-response expression accepted “yes” and “confirmed” independently,
+  but not the common combined phrase.
+- **Resolution:** accept “yes confirmed” and “yes, confirmed” variants; keep the match constrained to
+  a whole-message affirmative so unrelated text cannot accept a proposal.
+- **Verification:** `tests/test_thread_lifecycle.py::test_affirmative_reply_books_first_proposed_slot`
+  and the full 180-test suite pass.
+- **Remaining risk:** free-form affirmations outside the explicit supported phrases may still need a
+  clarification rather than selecting a slot.
+
+### 2026-11-28 — Confirmed booking could be untracked after a reply failure
+
+- **Observed:** code inspection found that the thread's confirmed event identity and reminder jobs
+  were persisted only after the confirmation email succeeded.
+- **Impact:** if sending the reply failed after the calendar event was confirmed, the thread could
+  be closed as deferred without retaining the event reference or reminder schedule.
+- **Root cause:** booking state persistence followed the outbound-mail action rather than the
+  irreversible calendar confirmation.
+- **Resolution:** persist the confirmed thread and meeting follow-ups immediately after calendar
+  confirmation and before attempting the reply; a send failure now leaves the event tracked and
+  surfaces the mail problem for owner attention.
+- **Verification:** `tests/test_thread_lifecycle.py::test_confirmed_event_state_is_persisted_if_reply_send_fails`
+  asserts the event and confirmed thread remain linked after a simulated mail transport failure.
+- **Remaining risk:** a failed outbound provider may still require an operator to send the local
+  draft or otherwise notify the participant.
+
+### 2026-11-28 — Rollback verification needed to recheck event ownership
+
+- **Observed:** review of the reschedule compensation path found that it verified restored times
+  and status but did not independently verify the MeetingPilot ownership tag on read-back.
+- **Impact:** stale or inconsistent provider read-back could mark a rollback complete without
+  confirming the event still belonged to MeetingPilot.
+- **Root cause:** rollback verification reused the original event's prior ownership assumption.
+- **Resolution:** require the restored event to remain confirmed and carry the MeetingPilot tag
+  before returning the thread to `confirmed`; otherwise retain `rescheduling` for owner review.
+- **Verification:** `tests/test_thread_lifecycle.py::test_unverified_reschedule_rollback_blocks_future_thread_mutation`
+  simulates an unowned rollback read-back and verifies the thread cannot be mutated automatically.
+- **Remaining risk:** actual CalDAV race and rollback behavior is not verified against a live server.
+
+### 2026-11-28 — Deferred message could overwrite a different sender's active thread
+
+- **Observed:** review found that a fail-closed deferral could replace persisted thread state even
+  when the message sender did not match the recorded participant.
+- **Impact:** an unrelated or malformed message in a known thread could discard the original
+  participant's confirmed or pending state before the normal decision-layer sender check.
+- **Root cause:** thread-state preservation in `_defer` was conditioned on a sender match, despite
+  deferral occurring earlier than the decision-layer identity check on some failure paths.
+- **Resolution:** preserve confirmed/rescheduling state and preserve pending proposal state when its
+  sender differs; defer the new message without replacing the active thread record.
+- **Verification:** `tests/test_thread_lifecycle.py::test_deferred_message_from_other_sender_does_not_replace_active_thread`
+  asserts the original confirmed state remains intact.
+- **Remaining risk:** a mismatched sender may still receive a safe holding response when the
+  configured policy permits it; it cannot change the active thread or calendar event.
+
 Add later issues using this template:
 
 ```text

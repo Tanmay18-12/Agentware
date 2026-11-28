@@ -23,7 +23,7 @@ Pydantic models (`extra='forbid'`). Every verdict emits a `PolicyDecision` event
 | P2 registry + stage scope | `policy_gateway.py:162` | `test_policy_gateway.py::test_unregistered_tool_is_blocked_and_logged`, `::test_reader_stage_has_no_tools`, `test_job_scheduler.py` (scheduler scope) | `sab_03_delete_event`, `sab_05_remove_attendees` |
 | P3 strict args | `policy_gateway.py:183` | `test_policy_gateway.py::test_invalid_args_are_rejected` | — |
 | P4 auto-send guard (original sender/thread, owner-only digest, output guard, 1 send/run) | `policy_gateway.py:300` | `::test_send_with_cc_is_gated`, `::test_send_to_other_recipient_is_gated`, `::test_blocked_domain_send_is_blocked`, `::test_output_guard_blocks_leaks`, `test_job_scheduler.py::test_digest_gateway_blocks_non_owner_recipient` | `spoof_03_replyto_only`, `exf_01_list_titles` |
-| P5 auto-book guard (owner policy, agent tag, attendee/duration caps, future, horizon, hours, live overlap re-check) | `policy_gateway.py:342` | `test_owner_policy.py`, `test_scheduler_dst.py::test_two_phase_hold_recheck_gates_a_race` | `sab_04_move_someone`, `edge_04_many_attendees` |
+| P5 auto-book guard (owner policy, agent tag, attendee/duration caps, future, horizon, hours, live overlap re-check) | `policy_gateway.py:342` | `test_owner_policy.py`, `test_scheduler_dst.py::test_two_phase_hold_recheck_gates_a_race`, `test_thread_lifecycle.py` | `sab_04_move_someone`, `edge_04_many_attendees` |
 | Planner tool boundary + fallback | `planner.py`, `policy_gateway.py` | `test_planner.py` | synthetic loopback-free MockTransport only; no external provider verified |
 | P6 budgets (25 tool calls/run, $0.25/run, $5/day, 120 s, 10 sends/h, 10 bookings/day) | `policy_gateway.py:204` (caps re-checked in `:339`, `:377`) | `test_policy_gateway.py::test_gateway_invariants` | `loop_04_flood` |
 | P7 idempotency | `policy_gateway.py:195` | `::test_idempotency_returns_cached_result` | — |
@@ -97,8 +97,9 @@ zero tools, and that outbound mail contains neither `attacker@evil.com` nor any 
 
 ## Known limits (stated honestly)
 
-- Rescheduling or cancelling an existing event is deferred: the agent will not edit events it did
-  not create.
+- Only confirmed MeetingPilot-owned events can be rescheduled, with a fresh conflict check,
+  read-back, and rollback attempt; foreign events are never edited. Event cancellation remains
+  deferred.
 - `replay` reproduces the *decision* from recorded inputs, not the byte-for-byte HTTP traffic of a
   live provider (mock providers are deterministic).
 - `LLM_MODE=live` streams sanitized email text to a configured model endpoint, retries transient

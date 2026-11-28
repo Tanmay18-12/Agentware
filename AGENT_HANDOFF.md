@@ -32,6 +32,8 @@ The result is a working hackathon MVP with:
   state.
 - Persisted triage records, sender nudges, meeting reminders, post-meeting action-item records, and
   an owner-only daily digest while the watcher or dashboard worker is active.
+- Multi-turn proposal confirmation and carefully verified rescheduling of MeetingPilot-owned
+  events; foreign events and cancellations are never changed automatically.
 - A kill switch and an append-only, hash-chained audit trail.
 - Optional adapters for Mailpit, IMAP/SMTP, and CalDAV.
 

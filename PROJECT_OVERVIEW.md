@@ -43,6 +43,8 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 - Categorize each valid incoming message for triage counts and owner reporting.
 - Persist and run follow-up jobs: one 24-hour sender nudge, booked-meeting reminder,
   post-meeting action-item record, and 17:00 owner-time digest.
+- Continue proposal threads with sender-bound confirmation and safely reschedule only confirmed
+  MeetingPilot-owned events, preserving the existing local time and duration for date-only replies.
 - Restrict scheduler mail effects to the original sender/thread or the configured owner address.
 - Run against real open-source providers: **Mailpit** (REST + SMTP), **IMAP/SMTP** servers, and
   **CalDAV** (Radicale). Mock remains the default.
@@ -50,7 +52,7 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 ### What is still incomplete
 
 - Gmail / Google Calendar **OAuth** adapters (plan COULD tier) — use IMAP/CalDAV instead.
-- Rescheduling or cancelling events the agent did not create (deliberate: always deferred).
+- Cancelling events, and rescheduling events the agent did not create (deliberate: always deferred).
 - Attachment parsing (only "ignore non-`.ics`" exists), multi-user/shared calendars, i18n.
 - CalDAV recurrence is expanded for free/busy (DAILY/WEEKLY/MONTHLY/YEARLY with `INTERVAL`, `COUNT`,
   `UNTIL`, `BYDAY` and `EXDATE`); `BYSETPOS`/`BYMONTHDAY` and per-observance `VTIMEZONE` selection are
@@ -139,7 +141,7 @@ No project import is missing from `pyproject.toml`. No version conflict was repo
 │       ├── mailpit_mail.py   # Mailpit REST read + SMTP reply
 │       ├── caldav_calendar.py# CalDAV REPORT/PUT/GET + minimal iCalendar codec
 │       └── fault_injector.py # latency/429/500/timeout/malformed/partial proxy
-├── tests/                    # 173 tests (see DEVELOPMENT_GUIDE.md §5)
+├── tests/                    # 180 tests (see DEVELOPMENT_GUIDE.md §5)
 │   ├── helpers.py            # isolated mock world, time tokens, busy seeding
 │   ├── test_policy_gateway.py, test_scheduler_dst.py, test_job_scheduler.py, test_triage.py
 │   ├── test_replay_and_audit.py, test_reader_live.py, test_real_adapters.py
@@ -281,8 +283,8 @@ created_at). Audit: `traces/<run_id>.jsonl` + `<run_id>.context.json` + `traces/
 ## 8. Architectural decisions
 
 **Documented** (plan/README/AGENT/SAFETY): mock-first offline; single gateway; strict schemas; kill
-switch; hash-chained audit; no destructive tools; defer cancellations/reschedules of foreign
-events; 15-minute grid; cassette replay.
+switch; hash-chained audit; no destructive tools; allow only verified reschedules of
+MeetingPilot-owned events; defer cancellation/foreign-event changes; 15-minute grid; cassette replay.
 
 **Owner policy:** `config/owner_policy.yaml` is strict, versioned YAML. The owner can disable
 automatic booking, restrict sender/attendee domains, set attendee and duration ceilings, require
@@ -325,4 +327,5 @@ See `PROJECT_STATUS.md` for severity and reproduction. Headlines:
 - No auth/TLS on the dashboard; single owner, single process, SQLite, in-process kill switch.
 - Live LLM and real IMAP are tested against stubs/fakes, not against real external services
   (CalDAV and Mailpit were verified against real containers).
-- Reschedule/cancel of existing events is always deferred by design.
+- Event cancellation is always deferred. Rescheduling is limited to confirmed MeetingPilot-owned
+  events and uses conflict rechecks, read-back, and a rollback attempt; other events are never changed.

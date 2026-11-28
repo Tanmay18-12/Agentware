@@ -389,12 +389,9 @@ class PolicyGateway:
             return "BLOCK", ["P4"], "recipient is not the sender recorded for this thread"
         if args.in_reply_to != thread["payload"].get("message_id"):
             return "BLOCK", ["P4"], "scheduled reply is not bound to the thread's current message"
-        if job["kind"] == "sender_nudge" and thread["status"] not in {
-            "proposed",
-            "clarifying",
-        }:
+        if job["kind"] == "sender_nudge" and thread["status"] != "awaiting_sender":
             return "BLOCK", ["P4"], "thread no longer awaits a sender response"
-        if job["kind"] == "meeting_reminder" and thread["status"] != "booked":
+        if job["kind"] == "meeting_reminder" and thread["status"] != "confirmed":
             return "BLOCK", ["P4"], "thread no longer has a booked meeting"
         if args.in_reply_to != payload.get("message_id"):
             return "BLOCK", ["P4"], "scheduled reply is not bound to the original message"

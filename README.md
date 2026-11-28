@@ -74,6 +74,10 @@ use the hash-chained JSONL event traces.
   24 hours before), a post-meeting action-item record, and a daily owner digest at 17:00 in the
   owner's timezone. New thread mail cancels a pending sender nudge. Digest delivery is restricted
   to the configured owner address by the policy gateway.
+- **Multi-turn threads.** A sender can confirm a proposed option in the same thread. A confirmed
+  MeetingPilot-owned event can be moved by a date-only reply while retaining its time and duration;
+  foreign events are never changed. Ownership, conflicts, and the final calendar state are checked
+  before the move is accepted.
 - **Inbox triage.** Valid incoming mail is categorized for reporting (meeting, question, FYI,
   newsletter, spam, or suspicious); suspicious mail is quarantined without provider actions.
   Dashboard state exposes today's category counts and sanitized scheduled-job status.
