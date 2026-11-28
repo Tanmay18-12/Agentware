@@ -1,4 +1,4 @@
-"""Command line interface: watch, inject, demo, kill, resume, explain, replay, verify-chain, serve."""
+"""Command line interface: watch, inject, demo, simulate, kill, resume, explain, replay, verify, serve."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from .adapters.mailpit_mail import MailpitMail
 from .adapters.mock_calendar import MockCalendar
 from .adapters.mock_mail import MockMail
 from .config import Settings
+from .counterparties import COUNTERPARTIES
 from .demo_world import reset_runtime, seed
 from .event_bus import EventBus
 from .job_scheduler import JobScheduler
@@ -183,6 +184,22 @@ def cmd_inject(args: argparse.Namespace, settings: Settings) -> int:
         )
     print(json.dumps(summary.as_dict(), indent=2))
     return 0
+
+
+def cmd_simulate_counterparties(args: argparse.Namespace, settings: Settings) -> int:
+    if not settings.local_simulation_allowed:
+        print(
+            "counterparty simulation requires MOCK_MODE=1, cassette/stub LLM, "
+            "PLANNER_MODE=off, and mock mail/calendar providers",
+            file=sys.stderr,
+        )
+        return 2
+    from .counterparty_simulator import CounterpartySimulator
+
+    services = build_services(settings)
+    results = asyncio.run(CounterpartySimulator(services).run(args.persona))
+    print(json.dumps(results, indent=2))
+    return 0 if all(result["completed"] for result in results) else 1
 
 
 def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
@@ -499,6 +516,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("seed", help="seed the mock calendar, sample emails and cassettes")
     sub.add_parser("demo", help="run the offline end-to-end demonstration")
+    simulate = sub.add_parser(
+        "simulate-counterparties",
+        help="run local picky-client, rescheduler and injection scenarios",
+    )
+    simulate.add_argument(
+        "--persona",
+        choices=("all", *(persona.id for persona in COUNTERPARTIES)),
+        default="all",
+    )
 
     watch = sub.add_parser(
         "watch", help="poll the mailbox and run due digest/reminder jobs"
@@ -538,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "seed": cmd_seed,
         "demo": cmd_demo,
+        "simulate-counterparties": cmd_simulate_counterparties,
         "watch": cmd_watch,
         "inject": cmd_inject,
         "kill": cmd_kill,

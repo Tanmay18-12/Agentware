@@ -1,7 +1,7 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Specified Phases 1–8 are implemented and tested locally; Phases 1–6,
-> both Phase 7 commits, and the Phase 8 dashboard commit are kept separate.
+> Audit date: **2026-11-28**. Specified Phases 1–9 are implemented and tested locally; each phase
+> and the Phase 7 cancellation-coverage follow-up are committed separately.
 > Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
@@ -42,6 +42,7 @@ CI lives in
 | Kill switch | COMPLETE | `kill_switch.py`, `policy_gateway.py`, `orchestrator.py`, `server.py` | Sentinel/API/CLI halt, task and provider-I/O cancellation, hold/draft cleanup, report and SSE; Reader, SMTP, CalDAV, digest, and concurrent-job cancellation regressions |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
 | Dashboard (SSE, policy feed, week calendar, threaded inbox, local personas, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | Sanitized audit rationale/rules, persisted thread statuses, audit-backed autonomy metrics, rolling event window; injection is server-gated to fully local mock mode |
+| Counterparty scenarios | COMPLETE; deterministic local personas | `counterparty_simulator.py`, `counterparties.py`, `cli.py` | Three multi-turn conversations pass through local JSON mail and the regular pipeline; no separate model endpoint or real recipient |
 | Mock mail/calendar adapters | COMPLETE | `adapters/mock_*.py` | demo + tests |
 | Mailpit adapter | COMPLETE (verified real) | `adapters/mailpit_mail.py` | read + SMTP reply + PROPOSE confirmed against Mailpit v1.34.0 |
 | IMAP/SMTP adapter | IMPLEMENTED BUT UNVERIFIED (real server) | `adapters/imap_mail.py`, `smtp_mail.py` | fake IMAP/SMTP transport tests only |
@@ -465,4 +466,27 @@ simulation. The simulated email used only local mock mail/calendar and cassette/
 **Not verified:** accessibility assessment, external-browser layout differences, or any live
 provider behavior. Dashboard simulation against live providers is intentionally blocked.
 
-**Next:** proceed to specified Phase 9 — local counterparty simulator — with a separate tested commit.
+## 21. Specified Phase 9 update — local counterparty simulator
+
+**Change:** `meetingpilot simulate-counterparties` runs the picky-client, serial-rescheduler, and
+spam/injection personas. Each exchange is written into a per-invocation local JSON mailbox and
+processed through the normal ten-stage orchestrator; replies are written by the mock mail adapter.
+The runner supports `--persona` for one scenario or defaults to all three, and reports each run ID,
+outcome, tool count, and human-intervention count.
+
+**Decision:** persona dialogue uses deterministic scripted replies, while the MeetingPilot side uses
+the configured `cassette` or rule-based `stub` Reader. A separate generative persona model was not
+added: the scenario runner stays reproducible and never contacts a model endpoint, while exercising
+the actual local negotiation, scheduling, rescheduling, quarantine, and audit paths. The shared
+configuration guard refuses non-local model/planner/mail/calendar modes.
+
+**Verified:** the full **202-test** suite, `make lint`, and isolated seven-scenario mock demo pass.
+The command was run end-to-end with all three personas: picky client BOOK→RESCHEDULED, serial
+rescheduler BOOK→RESCHEDULED→RESCHEDULED, and injector QUARANTINED with zero tool calls. Every
+scenario completed with zero human interventions; run and index hash chains verified.
+
+**Not verified:** behavior with generative persona models or any real mail/model/calendar provider;
+those paths are intentionally excluded.
+
+**Next:** proceed to specified Phase 10 — polish, evaluation, and Trap Pack expansion — with a
+separate tested commit.

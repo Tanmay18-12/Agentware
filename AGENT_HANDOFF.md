@@ -75,6 +75,8 @@ The dashboard at `http://127.0.0.1:8000` presents:
 - Kill and acknowledged-resume controls.
 
 The UI is a single static HTML page with vanilla JavaScript; there is no frontend build system.
+For multi-turn local integration scenarios, run `uv run meetingpilot simulate-counterparties`;
+only fully local model/mail/calendar configurations are accepted.
 
 ## 3. Architecture at a glance
 

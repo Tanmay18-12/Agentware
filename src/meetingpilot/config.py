@@ -357,6 +357,16 @@ class Settings:
 
     # ---- paths -------------------------------------------------------
     @property
+    def local_simulation_allowed(self) -> bool:
+        return (
+            self.mock_mode
+            and self.llm_mode in {"cassette", "stub"}
+            and self.planner_mode == "off"
+            and self.mail_provider == "mock"
+            and self.calendar_provider == "mock"
+        )
+
+    @property
     def inbox_dir(self) -> Path:
         return self.sandbox_dir / "inbox"
 

@@ -9,6 +9,7 @@ Built for **Hackathon Raptors · Agentware 2026 · Track T1 (Inbox & Calendar)**
 $ cp .env.example .env
 $ uv sync --extra dev
 $ make demo          # seed sandbox + full offline end-to-end run
+$ uv run meetingpilot simulate-counterparties # multi-turn local mail scenarios
 ```
 
 `make demo` needs **no API keys and no network**. `MOCK_MODE=1` and `LLM_MODE=cassette` are the
@@ -20,6 +21,11 @@ Real providers are opt-in and still login-free: `MAIL_PROVIDER=mailpit|imap` and
 
 Dashboard: `make serve` → <http://127.0.0.1:8000>. It includes live policy explanations, a
 week calendar, tracked conversation threads, autonomy metrics and local-only persona simulations.
+
+`uv run meetingpilot simulate-counterparties` runs the picky-client, serial-rescheduler, and
+injection-probe conversations through the normal pipeline and local mock mail. Persona replies are
+deterministic scripts; no separate model endpoint, credential, or real recipient is used. The command
+refuses to run unless all configured model and provider paths are local.
 
 To exercise the live-LLM request path without an API key or external service, run
 `uv run python scripts/smoke_live_llm.py`. It starts a local streaming stub, processes a synthetic

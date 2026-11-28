@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .cli import Services, build_services
 from .config import Settings
+from .counterparties import public_counterparties
 from .job_scheduler import JobScheduler
 
 logger = logging.getLogger(__name__)
@@ -29,16 +30,6 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 def is_loopback_host(host: str) -> bool:
     """True when the dashboard is only reachable from this machine."""
     return (host or "").strip().strip("[]").lower() in LOOPBACK_HOSTS
-
-
-def _simulation_allowed(settings: Settings) -> bool:
-    return (
-        settings.mock_mode
-        and settings.llm_mode in {"cassette", "stub"}
-        and settings.planner_mode == "off"
-        and settings.mail_provider == "mock"
-        and settings.calendar_provider == "mock"
-    )
 
 
 def _recent_audit_events(services: Services) -> list[dict[str, Any]]:
@@ -136,6 +127,7 @@ async def _state(services: Services) -> dict[str, Any]:
         "audit_events": _recent_audit_events(services),
         "recent_event_timestamps": store.recent_event_timestamps(10),
         "threads": _thread_rows(services),
+        "personas": public_counterparties(),
         "deferred_items": store.list_deferred_items(),
         "triage_today": triage_counts,
         "scheduled_jobs": [
@@ -152,7 +144,7 @@ async def _state(services: Services) -> dict[str, Any]:
             "llm_mode": settings.llm_mode,
             "mail_provider": settings.mail_provider,
             "calendar_provider": settings.calendar_provider,
-            "simulation_allowed": _simulation_allowed(settings),
+            "simulation_allowed": settings.local_simulation_allowed,
         },
     }
 
@@ -366,7 +358,7 @@ def create_app(services: Services | None = None, settings: Settings | None = Non
 
     @app.post("/api/inject")
     async def inject(request: Request) -> JSONResponse:
-        if not _simulation_allowed(services.settings):
+        if not services.settings.local_simulation_allowed:
             raise HTTPException(
                 status_code=403,
                 detail=(

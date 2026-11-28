@@ -44,6 +44,9 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
   statuses, and monitor audit-backed autonomy metrics plus the kill-switch activity window.
 - Simulate messages from local persona presets; simulations use the configured local/mock providers
   only, enforced by the API, and never contact a preset recipient.
+- Run `uv run meetingpilot simulate-counterparties` for three scripted multi-turn negotiations
+  (picky client, serial rescheduler, injection probe) through the local mock-mail pipeline. The
+  scenarios are deterministic and require no separate persona-model service.
 - Categorize each valid incoming message for triage counts and owner reporting.
 - Persist and run follow-up jobs: one 24-hour sender nudge, booked-meeting reminder,
   post-meeting action-item record, and 17:00 owner-time digest.

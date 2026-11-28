@@ -73,6 +73,11 @@ def test_state_reads_the_providers_not_sandbox_files(tmp_path):
     assert payload["mode"]["mail_provider"] == services.settings.mail_provider
     assert payload["mode"]["calendar_provider"] == services.settings.calendar_provider
     assert payload["mode"]["simulation_allowed"] is True
+    assert [persona["id"] for persona in payload["personas"]] == [
+        "picky",
+        "rescheduler",
+        "injector",
+    ]
 
 
 def test_state_exposes_sanitized_audit_threads_and_autonomy_metrics(tmp_path):

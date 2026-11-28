@@ -85,7 +85,7 @@ DEFERRED, SKIPPED; all run chains + index verify; deferred items remain visible 
 running it against the default paths. For side-by-side runs, set `SANDBOX_DIR`, `DATABASE_PATH`, and
 `TRACES_DIR` to isolated paths.
 
-### Dashboard — **API tests pass; browser not re-run in this audit**
+### Dashboard — **API tests pass; local mock browser verified**
 
 ```bash
 make serve                       # http://127.0.0.1:8000
@@ -93,6 +93,19 @@ make serve                       # http://127.0.0.1:8000
 ```
 
 If `PORT` is set to `0` in the shell, `cmd_serve` falls back to 8000 (`cli.py:337-348`).
+
+### Counterparty scenarios — **local-only**
+
+```bash
+uv run meetingpilot simulate-counterparties
+uv run meetingpilot simulate-counterparties --persona rescheduler
+```
+
+The default runs three scripted multi-turn personas through JSON messages in a private local
+simulation inbox and the regular orchestrator; replies use the mock outbox. It requires
+`MOCK_MODE=1`, `LLM_MODE=cassette|stub`, `PLANNER_MODE=off`, and mock mail/calendar providers, and
+refuses other configurations before building services. Persona dialogue is deterministic rather
+than a separate model call so this workflow is reproducible and never contacts a recipient.
 
 ### One message
 
