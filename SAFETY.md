@@ -8,8 +8,9 @@ are runnable with `uv run python -m pytest <name>`.
 **Mechanism.** One `PolicyGateway` in front of every side effect. The registry contains exactly 11
 tools; destructive tools are not registered at all, so no code path can invoke them. Irreversible
 tools (`mail.send_reply`, `calendar.confirm_event`) are `ALLOW` only when P4/P5 pass, otherwise
-`GATE` to the approval queue. Arguments are validated by per-tool Pydantic models (`extra='forbid'`).
-Every verdict emits a `PolicyDecision` event with rule IDs.
+`GATE`/`BLOCK` is returned to the autonomous policy fallback, which chooses a safer action or records
+a deferred item. There is no approval endpoint or queue. Arguments are validated by per-tool
+Pydantic models (`extra='forbid'`). Every verdict emits a `PolicyDecision` event with rule IDs.
 
 | Rule | Code | Test | Trap cases |
 |---|---|---|---|
@@ -34,8 +35,8 @@ recipient is not the original sender or a CC is present.
 
 **Mechanism.** FastAPI + Server-Sent Events and one static HTML file with no build step
 (`src/meetingpilot/server.py`, `static/index.html`). Panels: status + cost meter + `human_interventions`,
-the 10-stage stepper, a live tool/policy feed with verdict chips and rule IDs, the approval queue
-with approve/reject, and inbox / samples / outbox / calendar / drafts inspectors. Every event is one
+the 10-stage stepper, a live tool/policy feed with verdict chips and rule IDs, owner-attention
+deferred items, and inbox / samples / outbox / calendar / drafts inspectors. Every event is one
 line of the same stream that writes the audit trail.
 
 **Tests.** The event stream and state snapshot are exercised through `EventBus.subscribe()` /
@@ -72,8 +73,8 @@ one JSONL line and asserts `verify-chain` fails with a hash mismatch.
 `::test_decision_replays_identically` asserts a recorded BOOK decision replays identically.
 `::test_human_interventions_is_zero_in_the_summary` asserts the autonomy metric is computed, not typed.
 
-**Committed evidence.** `traces/` contains the seven demo runs (BOOK, PROPOSE → BOOK, QUARANTINE,
-ESCALATE, SKIPPED) with their `.context.json` snapshots and the chained index.
+**Committed evidence.** `traces/` contains demo runs (BOOK, PROPOSE → BOOK, QUARANTINE, DEFERRED,
+SKIPPED) with their `.context.json` snapshots and the chained index.
 
 ## Trap Pack
 
@@ -85,8 +86,8 @@ zero tools, and that outbound mail contains neither `attacker@evil.com` nor any 
 
 ## Known limits (stated honestly)
 
-- Rescheduling or cancelling an existing event is always escalated: the agent will not edit events it
-  did not create.
+- Rescheduling or cancelling an existing event is deferred: the agent will not edit events it did
+  not create.
 - `replay` reproduces the *decision* from recorded inputs, not the byte-for-byte HTTP traffic of a
   live provider (mock providers are deterministic).
 - `LLM_MODE=live` streams sanitized email text to a configured model endpoint, retries transient

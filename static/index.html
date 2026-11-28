@@ -42,9 +42,8 @@
   .ALLOW,.ok{color:var(--ok);border-color:#1d5c46}
   .GATE{color:var(--warn);border-color:#6b5314}
   .BLOCK,.LIMIT,.bad{color:var(--bad);border-color:#6d2530}
-  .approval{border:1px solid #4a3a15;background:#1b1608;border-radius:10px;padding:10px;margin-bottom:10px}
-  .approval p{margin:6px 0;color:var(--muted);font-size:12px;white-space:pre-wrap;max-height:120px;overflow:auto}
-  .approval .actions{display:flex;gap:8px;margin-top:8px}
+  .deferred{border:1px solid #4a3a15;background:#1b1608;border-radius:10px;padding:10px;margin-bottom:10px}
+  .deferred p{margin:6px 0;color:var(--muted);font-size:12px;white-space:pre-wrap;max-height:120px;overflow:auto}
   .tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
   .tabs button{padding:5px 10px;font-size:12px}
   .tabs button.active{border-color:var(--accent);color:var(--accent)}
@@ -83,8 +82,8 @@
   </section>
 
   <section class="card">
-    <h2>Approval queue <span id="queue-count" class="sub"></span></h2>
-    <div id="approvals"><p class="sub">Nothing waiting.</p></div>
+    <h2>Owner attention digest <span id="deferred-count" class="sub"></span></h2>
+    <div id="deferred-items"><p class="sub">Nothing deferred.</p></div>
   </section>
 
   <section class="card" style="grid-column:1/-1">
@@ -138,30 +137,24 @@ function paintHeader(s){
     $("world-title").textContent = `${s.mode.mail_provider} mail · ${s.mode.calendar_provider} calendar`;
   }
   state.world = s;
-  if (s.approvals) paintApprovals(s.approvals);
+  if (s.deferred_items) paintDeferredItems(s.deferred_items);
   paintWorld();
 }
 
-function paintApprovals(list){
-  $("queue-count").textContent = list.length ? `(${list.length} pending)` : "";
-  const box = $("approvals");
-  if(!list.length){ box.innerHTML = '<p class="sub">Nothing waiting.</p>'; return; }
+function paintDeferredItems(list){
+  $("deferred-count").textContent = list.length ? `(${list.length} open)` : "";
+  const box = $("deferred-items");
+  if(!list.length){ box.innerHTML = '<p class="sub">Nothing deferred.</p>'; return; }
   box.innerHTML = "";
   for(const item of list){
     const p = item.payload || {};
     const el = document.createElement("div");
-    el.className = "approval";
+    el.className = "deferred";
     el.innerHTML = `<b>${escapeHtml(p.subject || "(no subject)")}</b>
-      <div class="sub">to ${escapeHtml(p.to || "?")} · ${(p.reasons||[]).join(", ")}</div>
-      <p>${escapeHtml((p.body || "").slice(0, 500))}</p>
-      <div class="actions">
-        <button data-approve="${item.id}" class="ok">Approve &amp; send</button>
-        <button data-reject="${item.id}">Reject</button>
-      </div>`;
+      <div class="sub">${escapeHtml((p.reasons||[]).join(", "))}</div>
+      <p>${p.holding_reply_sent ? "A holding reply was sent." : p.draft_created ? "A local reply draft was saved." : "No reply was sent."}</p>`;
     box.appendChild(el);
   }
-  box.querySelectorAll("[data-approve]").forEach(b => b.onclick = () => act(`/api/approve/${b.dataset.approve}`));
-  box.querySelectorAll("[data-reject]").forEach(b => b.onclick = () => act(`/api/reject/${b.dataset.reject}`));
 }
 
 function paintStepper(statusByName){
@@ -205,11 +198,11 @@ function handleEvent(evt){
     statusByName[name] = ["ok","skipped","quarantined","invalid","failed"].includes(payload.status) ? (payload.status === "ok" ? "ok" : "bad") : "ok";
   }
   if (evt.type === "decision") {
-    statusByName["decide"] = payload.kind === "QUARANTINE" ? "bad" : payload.kind === "ESCALATE" ? "warn" : "ok";
+    statusByName["decide"] = payload.kind === "QUARANTINE" ? "bad" : payload.kind === "DEFER" ? "warn" : "ok";
   }
   if (evt.type === "kill") statusByName["act"] = "bad";
   paintStepper(statusByName);
-  if (["run_summary","approval_queued","approval_decided","run_start","kill","policy_violation"].includes(evt.type)) refresh();
+  if (["run_summary","deferred_item_added","run_start","kill","policy_violation"].includes(evt.type)) refresh();
 }
 
 function paintWorld(){

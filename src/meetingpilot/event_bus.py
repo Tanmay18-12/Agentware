@@ -32,7 +32,7 @@ def compute_hash(prev_hash: str, record: dict[str, Any]) -> str:
 
 
 class StateStore:
-    """SQLite: run state, events, idempotency keys, budget counters, approvals."""
+    """SQLite: run state, audit events, idempotency, budgets, cursors and deferred items."""
 
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -73,9 +73,10 @@ class StateStore:
                     name TEXT NOT NULL, ts REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS totals (name TEXT PRIMARY KEY, value REAL DEFAULT 0);
-                CREATE TABLE IF NOT EXISTS approvals (
-                    id TEXT PRIMARY KEY, run_id TEXT, kind TEXT, payload TEXT,
-                    status TEXT DEFAULT 'pending', created_at TEXT, decided_at TEXT
+                CREATE TABLE IF NOT EXISTS deferred_items (
+                    id TEXT PRIMARY KEY, run_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+                    payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL, resolved_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS thread_state (
                     thread_id TEXT PRIMARY KEY, run_id TEXT, status TEXT, payload TEXT, updated_at TEXT
@@ -273,19 +274,28 @@ class StateStore:
             row = self.conn.execute("SELECT value FROM totals WHERE name = ?", (name,)).fetchone()
         return float(row["value"]) if row else 0.0
 
-    # -- approvals -----------------------------------------------------
-    def add_approval(self, approval_id: str, run_id: str, kind: str, payload: dict[str, Any]) -> None:
+    # -- deferred owner attention -------------------------------------
+    def add_deferred_item(
+        self, item_id: str, run_id: str, thread_id: str, payload: dict[str, Any]
+    ) -> None:
         with self._lock, self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO approvals (id, run_id, kind, payload, status, created_at)"
-                " VALUES (?,?,?,?, 'pending', ?)",
-                (approval_id, run_id, kind, canonical(payload), now_iso()),
+                "INSERT OR REPLACE INTO deferred_items (id, run_id, thread_id, payload, status, created_at)"
+                " VALUES (?,?,?,?,'open',?)",
+                (item_id, run_id, thread_id, canonical(payload), now_iso()),
             )
 
-    def list_approvals(self, status: str = "pending") -> list[dict[str, Any]]:
+    def update_deferred_item(self, item_id: str, payload: dict[str, Any]) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE deferred_items SET payload=? WHERE id=? AND status='open'",
+                (canonical(payload), item_id),
+            )
+
+    def list_deferred_items(self, status: str = "open") -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM approvals WHERE status = ? ORDER BY created_at", (status,)
+                "SELECT * FROM deferred_items WHERE status = ? ORDER BY created_at", (status,)
             ).fetchall()
         out = []
         for row in rows:
@@ -294,22 +304,14 @@ class StateStore:
             out.append(item)
         return out
 
-    def decide_approval(self, approval_id: str, status: str) -> dict[str, Any] | None:
+    def resolve_deferred_item(self, item_id: str) -> bool:
         with self._lock, self.conn:
-            row = self.conn.execute(
-                "SELECT * FROM approvals WHERE id = ?", (approval_id,)
-            ).fetchone()
-            if row is None or row["status"] != "pending":
-                # A decided approval is final; deciding twice must not change it.
-                return None
-            self.conn.execute(
-                "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?",
-                (status, now_iso(), approval_id),
+            cursor = self.conn.execute(
+                "UPDATE deferred_items SET status='resolved', resolved_at=? "
+                "WHERE id=? AND status='open'",
+                (now_iso(), item_id),
             )
-        item = dict(row)
-        item["payload"] = json.loads(item["payload"])
-        item["status"] = status
-        return item
+        return cursor.rowcount == 1
 
     # -- thread state --------------------------------------------------
     def set_thread_state(self, thread_id: str, run_id: str, status: str, payload: dict[str, Any]) -> None:

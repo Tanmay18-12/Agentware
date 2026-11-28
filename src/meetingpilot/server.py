@@ -1,4 +1,4 @@
-"""FastAPI dashboard: state snapshot, SSE stream, kill/resume, approval queue, inject."""
+"""FastAPI dashboard: state snapshot, SSE stream, kill/resume, owner digest and simulation."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ async def _state(services: Services) -> dict[str, Any]:
             "violations": int(store.total("violations")),
             "human_interventions": sum(int(run.get("human_interventions") or 0) for run in runs),
         },
-        "approvals": store.list_approvals(),
+        "deferred_items": store.list_deferred_items(),
         "inbox": await _mail_rows_for(services, "inbox"),
         "samples": _listing(settings.sandbox_dir / "inbox_samples"),
         "outbox": _outbox(settings.outbox_dir),
@@ -197,18 +197,6 @@ def create_app(services: Services | None = None, settings: Settings | None = Non
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return JSONResponse(services.kill.status())
-
-    @app.post("/api/approve/{approval_id}")
-    async def approve(approval_id: str) -> JSONResponse:
-        result = await services.orchestrator.approve(approval_id)
-        return JSONResponse(result, status_code=200 if result.get("ok") else 404)
-
-    @app.post("/api/reject/{approval_id}")
-    async def reject(approval_id: str) -> JSONResponse:
-        decided = services.bus.store.decide_approval(approval_id, "rejected")
-        if decided is None:
-            raise HTTPException(status_code=404, detail="approval not found")
-        return JSONResponse({"ok": True, "approval_id": approval_id, "status": "rejected"})
 
     @app.post("/api/inject")
     async def inject(request: Request) -> JSONResponse:

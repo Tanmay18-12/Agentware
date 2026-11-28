@@ -1,10 +1,10 @@
-"""Dashboard state: provider-backed inbox/calendar, plus the approve/reject endpoints."""
+"""Dashboard state and autonomous deferred-item flow."""
 
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from helpers import base_prefs, make_world
+from helpers import base_prefs, make_world, materialize
 from meetingpilot.adapters.mock_calendar import MockCalendar
 from meetingpilot.adapters.mock_mail import MockMail
 from meetingpilot.cli import Services
@@ -71,22 +71,14 @@ def test_state_reads_the_providers_not_sandbox_files(tmp_path):
     assert payload["mode"]["calendar_provider"] == services.settings.calendar_provider
 
 
-def test_reject_endpoint_is_idempotent_for_the_queue(tmp_path):
+def test_human_approval_routes_are_removed(tmp_path):
     client, services = _client(tmp_path)
-    services.bus.store.add_approval(
-        "apr_test",
-        "run_test",
-        "escalation",
-        {"to": "dana@company.com", "thread_id": "t", "subject": "s", "body": "b", "slots": []},
-    )
 
-    rejected = client.post("/api/reject/apr_test")
-    assert rejected.status_code == 200
-    assert rejected.json()["status"] == "rejected"
-    assert services.bus.store.list_approvals("pending") == []
+    assert client.post("/api/approve/apr_test").status_code == 404
+    assert client.post("/api/reject/apr_test").status_code == 404
+    assert "deferred_items" in client.get("/api/state").json()
+    assert not hasattr(services.bus.store, "list_approvals")
 
-    missing = client.post("/api/reject/apr_test")
-    assert missing.status_code == 404
 
 
 def _services_with(tmp_path, *, host: str = "127.0.0.1", token: str = "") -> Services:
@@ -131,3 +123,26 @@ def test_loopback_without_token_stays_open(tmp_path):
     client = TestClient(create_app(_services_with(tmp_path)))
 
     assert client.get("/api/state").status_code == 200
+
+
+def test_dashboard_inject_defers_and_sends_holding_reply_without_approval(tmp_path):
+    client, services = _client(tmp_path)
+    payload = materialize(
+        {
+            "from": "ceo@company.com",
+            "subject": "Board sync",
+            "body": "Can we meet {{D1_1000}} for 30 minutes?",
+            "message_id": "<dashboard-smoke@company.com>",
+            "thread_id": "dashboard-smoke",
+        }
+    )
+
+    injected = client.post("/api/inject", json=payload)
+
+    assert injected.status_code == 200
+    assert injected.json()["decision"] == "DEFER"
+    state = client.get("/api/state").json()
+    assert state["deferred_items"]
+    assert state["outbox"]
+    events = services.bus.store.events(injected.json()["run_id"])
+    assert not any(event["type"].startswith("approval_") for event in events)

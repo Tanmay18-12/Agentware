@@ -121,7 +121,6 @@ class GatewayResult:
     executed: bool = False
     result: Any = None
     latency_ms: float = 0.0
-    approval_id: str | None = None
 
     @property
     def allowed(self) -> bool:

@@ -1,7 +1,8 @@
 # MeetingPilot — Project Status
 
-> Audit date: **2026-11-28**. Feature claims below are updated through the IMAP watch-cursor phase;
-> test counts and verification are recorded in the phase entries below.
+> Audit date: **2026-11-28**. Feature claims include the specified approval-queue removal
+> (Phase 2); full-suite, lint, and isolated demo verification passed.
+> Test counts and verification details are recorded in the phase entries below.
 > Companion documents: [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md),
 > [`DEVELOPMENT_GUIDE.md`](DEVELOPMENT_GUIDE.md).
 
@@ -27,13 +28,13 @@ CI lives in
 | Reader: live OpenAI-compatible | IMPLEMENTED, streamed and tested vs loopback stub | `pipeline/reader_llm.py`, `tests/test_reader_live.py`, `scripts/smoke_live_llm.py` | bounded transient retries + one schema repair; real external provider **unverified** |
 | Validator (bounds, past, horizon, DST gap) | COMPLETE | `pipeline/validator.py` | scheduler/validator tests |
 | Scheduler (phrases, grid, buffers, protected blocks, scoring) | COMPLETE | `pipeline/scheduler.py` | DST tests, demo, real conflict run |
-| Decision matrix (BOOK/PROPOSE/CLARIFY/ESCALATE/FILE/QUARANTINE) | COMPLETE | `orchestrator.py:382` | demo + trap pack |
+| Decision matrix (BOOK/PROPOSE/CLARIFY/DEFER/FILE/QUARANTINE) | COMPLETE | `orchestrator.py` | full suite + demo + Trap Pack pass |
 | Two-phase booking + race re-check | COMPLETE | `orchestrator.py:476-594` | `test_two_phase_hold_recheck_gates_a_race` |
 | Post-commit verification/compensation | IMPLEMENTED, indirect coverage | `orchestrator.py:768` | no dedicated test for COMPENSATED |
-| Approval queue + approve/reject endpoints | COMPLETE | `orchestrator.py:835`, `server.py:140`, `event_bus.py:273` | approve books + sends through the gateway, reject sends nothing, approvals survive kill/resume; double-decide is rejected (`tests/test_approvals.py`, `tests/test_server.py`) |
+| Deferred owner-attention items; no approval queue or endpoints | COMPLETE | `orchestrator.py`, `server.py`, `event_bus.py` | durable digest state; full suite covers deferral and removed routes |
 | Kill switch | COMPLETE | `kill_switch.py` | 4 tests incl. latency <1 s |
 | Audit chain + replay + explain | COMPLETE | `event_bus.py:310-430`, `cli.py:245-319` | replay/tamper tests |
-| Dashboard (SSE, feed, queue, inject, KILL) | COMPLETE for state/queue; token auth supported | `server.py`, `static/index.html` | `/api/*` and `/events` require configured token; non-loopback bind fails closed without one; no browser-level run |
+| Dashboard (SSE, feed, deferred items, inject, KILL) | COMPLETE; token auth supported | `server.py`, `static/index.html` | `/api/*` and `/events` require configured token; non-loopback bind fails closed without one; deferred-state API covered in full suite |
 | Mock mail/calendar adapters | COMPLETE | `adapters/mock_*.py` | demo + tests |
 | Mailpit adapter | COMPLETE (verified real) | `adapters/mailpit_mail.py` | read + SMTP reply + PROPOSE confirmed against Mailpit v1.34.0 |
 | IMAP/SMTP adapter | IMPLEMENTED BUT UNVERIFIED (real server) | `adapters/imap_mail.py`, `smtp_mail.py` | fake IMAP/SMTP transport tests only |
@@ -42,7 +43,7 @@ CI lives in
 | Real-provider `watch` loop | IMAP cursor implemented; full loop unverified | `cli.py`, `adapters/imap_mail.py` | focused UID paging/reset and SQLite persistence tests; no real server loop yet |
 | Trap Pack | COMPLETE | `tests/trap_pack/` | 32/32 pass, report regenerated |
 | Gmail / Google Calendar OAuth | NOT IMPLEMENTED | — | plan COULD; use IMAP/CalDAV |
-| Reschedule/cancel of existing events | NOT IMPLEMENTED (by design) | `orchestrator.py:398-410` | always ESCALATE |
+| Reschedule/cancel of existing events | NOT IMPLEMENTED (by design) | `orchestrator.py` | defer; never modify a foreign event |
 | Attachment parsing (.ics invites) | NOT IMPLEMENTED | `pipeline/ingest.py` | non-`.ics` ignored |
 | Multi-user / shared calendars | NOT IMPLEMENTED | — | single owner |
 | Recurring events (`RRULE`/`EXDATE`) | IMPLEMENTED for free/busy | `caldav_calendar.py` | DAILY/WEEKLY/MONTHLY/YEARLY with `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY` + `EXDATE`; `BYSETPOS`/`BYMONTHDAY` unsupported; `list_events` lists the series once |
@@ -66,7 +67,7 @@ container: a foreign `DTSTART;TZID=Asia/Kolkata:20261130T100000` + `DURATION:PT3
 04:30–05:00Z in free/busy (previously 10:00–10:30Z).
 
 **RISK-01 — MITIGATED 2026-11-28: token auth for every control endpoint.**
-`server.py` exposes `/api/inject`, `/api/kill`, `/api/approve`, so every `/api/*` request and the
+`server.py` exposes `/api/inject` and `/api/kill`, so every `/api/*` request and the
 `/events` stream now require `DASHBOARD_TOKEN` when one is configured (`X-Dashboard-Token`,
 `Authorization: Bearer …`, or `?token=` for SSE), compared with `hmac.compare_digest`. A non-loopback
 `HOST` with no token fails closed (HTTP 503) and `meetingpilot serve` refuses to start; the dashboard
@@ -146,16 +147,15 @@ concurrent clients this can block the event loop. Local-only today.
 
 ## 5. Test coverage
 
-Current: **137 tests, all passing** (full run after the Phase 3 logging change). Coverage spans the
+Current: **139 tests, all passing** (specified Phase 2 full run). Coverage spans the
 policy gateway and property checks, scheduling/DST, kill switch, replay/audit, live Reader streaming,
-real-adapter protocol stubs, approvals, dashboard API, prefiltering, concurrency, the 32-case Trap
+real-adapter protocol stubs, deferred decisions, dashboard API, prefiltering, concurrency, the 32-case Trap
 Pack, CalDAV recurrence, adapter regressions, and IMAP cursor paging/persistence.
 
 Missing coverage, in priority order:
 
 - CalDAV `BYSETPOS`/`BYMONTHDAY` rules (the common shapes are covered by `tests/test_caldav_recurrence.py`).
-- `Orchestrator.approve()` and `/api/approve|reject` end-to-end.
-- Dashboard `_state`, SSE disconnect behaviour, `/api/inject` error paths.
+- Dashboard browser-level interaction and SSE disconnect behaviour; `/api/inject` error paths.
 - Real IMAP server (Dovecot/GreenMail) integration.
 - Real LLM provider request/response.
 - Kill switch during a *provider* call with real adapters.
@@ -206,12 +206,12 @@ both with regression tests.)*
 ### Priority 4 — future
 
 8. Gmail/Google Calendar OAuth adapters (plan COULD), preference learning, multi-user calendars,
-   reschedule/cancel of agent-created events with human approval.
+   reschedule/cancel of agent-created events with explicit safe policy.
 
 ## 8. Next five concrete tasks
 
 1. Add dashboard authentication/token check before any non-loopback deployment (≈90 min).
-2. Add a browser-level dashboard smoke test (inject → approve → outbox grows) (≈45 min).
+2. *(Done 2026-11-28: dashboard API integration test covers inject → defer → deferred digest state.)* Add real browser automation if the project adopts a browser-test dependency.
 3. Refresh `AGENT.md`/`SAFETY.md` references and test counts; record the Mailpit/CalDAV verification
    commands in the README (≈30 min).
 4. Add real-IMAP (Dovecot) integration coverage; keep the fake transport as the fast path (≈90 min).
@@ -280,3 +280,34 @@ the durable audit/replay record; this change adds no new log files or dependency
 **Verified:** formatter schema/privacy tests and invalid-level validation; `make test` (**137
 passed**), `make lint`, and the local live smoke. The smoke used a loopback model stub and mock
 providers; no credentials or real providers were used.
+
+## 13. Roadmap update — dashboard action-flow integration (pre-redesign)
+
+**Change:** this earlier roadmap test covered an approval action flow. The specified Phase 2
+redesign has since removed approval routes and controls; see Phase 14 below for current behavior.
+
+**Decision:** use the repository's existing FastAPI `TestClient` without adding Playwright or a
+browser dependency. Browser rendering and JavaScript event handling remain explicitly unverified.
+
+**Historical verification:** the test above passed before approval routes were removed.
+
+## 14. Specified Phase 2 update — autonomous decision ladder
+
+**Change:** replaced `ESCALATE` and the approval workflow with `DEFER`/`DEFERRED`, durable owner
+attention items, and a safe holding reply or local draft when policy permits. Removed approval API
+routes and dashboard controls. Spoof signals now quarantine before Reader or provider calls.
+
+**Decision:** a policy-denied action must not be retried unchanged. The system may choose a lower-risk
+alternative; unresolved work is stored for the owner digest, not a blocking approval queue.
+Existing local databases are not destructively migrated; any old `approvals` table is unused.
+
+**Near miss:** two spoofed Reply-To inputs reached free/busy because their weighted score was below
+the previous quarantine threshold. Screening now quarantines spoof flags before Reader/provider calls.
+Details and residual risks are recorded in `FAILURES.md`.
+
+**Verified:** 47 focused tests passed across deferred decisions, server API, kill switch, and Trap
+Pack; the complete **139-test** suite passed; `make lint` passed; and an isolated offline demo
+completed all seven scenarios, verified every run chain and the index, and produced two deferred
+owner-attention items. No live credentials or external services were used.
+
+**Next:** proceed to specified Phase 3 — owner policy — and validate it in a separate phase commit.

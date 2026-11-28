@@ -146,7 +146,7 @@ def cmd_demo(args: argparse.Namespace, settings: Settings) -> int:
     print(f"\nReplies in sandbox/outbox: {len(outbox)}")
     for path in outbox:
         print(f"  · {path.name}")
-    print(f"Approvals waiting: {len(services.bus.store.list_approvals())}")
+    print(f"Deferred owner-attention items: {len(services.bus.store.list_deferred_items())}")
     print(f"Traces: {settings.traces_dir}")
     return 0 if ok else 1
 
@@ -361,7 +361,7 @@ def cmd_status(args: argparse.Namespace, settings: Settings) -> int:
             {
                 "kill_switch": services.kill.status(),
                 "runs": len(services.bus.store.list_runs(100)),
-                "pending_approvals": len(services.bus.store.list_approvals()),
+                "deferred_items": len(services.bus.store.list_deferred_items()),
                 "minutes_saved": services.bus.store.total("minutes_saved"),
                 "recent_runs": services.bus.store.list_runs(5),
             },

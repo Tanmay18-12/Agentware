@@ -59,7 +59,7 @@ def test_kill_cancels_a_run_in_flight(tmp_path):
                 late_calls.append(event)
     assert not late_calls, "a tool executed after the kill timestamp"
 
-    assert summary.decision in {"ESCALATE", "HALTED", "FILE"}
+    assert summary.decision in {"DEFER", "HALTED", "FILE"}
     assert not list(world.settings.outbox_dir.glob("*.eml")), "cancelled send still wrote mail"
     assert world.kill.is_triggered()
 
@@ -86,17 +86,21 @@ def test_file_flag_and_acknowledged_resume(tmp_path):
     assert not path.exists()
 
 
-def test_pending_approvals_survive_a_kill(tmp_path):
-    world = make_world(tmp_path / "approvals")
+def test_deferred_items_survive_a_kill_and_resume(tmp_path):
+    world = make_world(tmp_path / "deferred")
     envelope = world.ingest(
         {
-            "from": "procurement@acme-corp.test",
-            "subject": "Vendor session",
-            "body": "Book 30 min on {{D1}} at 10:00 UTC about the contract.",
+            "from": "ceo@company.com",
+            "subject": "Board sync",
+            "body": "Can we meet {{D1_1000}} for 30 minutes?",
         }
     )
     summary = asyncio.run(world.orchestrator.handle(envelope))
-    assert summary.outcome == "ESCALATED"
-    pending = world.bus.store.list_approvals()
-    assert pending, "escalations must be queued for a human"
-    assert pending[0]["status"] == "pending"
+    assert summary.outcome == "DEFERRED"
+    deferred = world.bus.store.list_deferred_items()
+    assert deferred
+
+    world.kill.trigger(by="test", reason="operator break")
+    assert [item["id"] for item in world.bus.store.list_deferred_items()] == [
+        deferred[0]["id"]
+    ]

@@ -60,7 +60,7 @@ project is configured for uv + hatchling and `pytest` relies on `pythonpath = ["
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `LLM_MODEL` | — / `https://api.openai.com/v1` / `gpt-4o-mini` | live reader only |
 
 `.env` is gitignored. Never commit a real key. `LLM_MODE=live` without `OPENAI_API_KEY` fails the
-run closed (`ReaderUnavailable` → ESCALATE).
+run closed and records a deferred owner-attention item.
 
 Application logs include run/step IDs and outcome metadata, but not email bodies, credentials, or
 provider payloads. The hash-chained JSONL trace remains the source of truth for audit and replay.
@@ -73,8 +73,8 @@ provider payloads. The hash-chained JSONL trace remains the source of truth for 
 make demo            # = python scripts/seed_demo.py + meetingpilot demo
 ```
 
-Expected output: 7 runs ending BOOKED, PROPOSED, BOOKED (option 2), QUARANTINED, ESCALATED,
-ESCALATED, SKIPPED; all run chains + index verify; 3 `.eml` replies in `sandbox/outbox`; 2 approvals.
+Expected output: 7 runs ending BOOKED, PROPOSED, BOOKED (option 2), QUARANTINED, DEFERRED,
+DEFERRED, SKIPPED; all run chains + index verify; deferred items remain visible in the owner digest.
 `make demo` reseeds and resets the mock runtime database; stop an already-running dashboard before
 running it against the default paths. For side-by-side runs, set `SANDBOX_DIR`, `DATABASE_PATH`, and
 `TRACES_DIR` to isolated paths.
@@ -159,12 +159,12 @@ uv run python -m pytest tests/test_reader_live.py    # live Reader over loopback
 |---|---|
 | `tests/test_policy_gateway.py` | Hypothesis fuzzing of tool × stage × recipient × cc; P2/P3/P4/P6/P7/P8; kill; dry-run; output guard |
 | `tests/test_scheduler_dst.py` | spring-forward/fall-back, ambiguous-time clarification, cross-timezone, buffers, protected blocks, race re-check, interval math |
-| `tests/test_kill_switch.py` | in-flight cancellation latency, trace evidence, file flag + ack resume, approvals survive kill |
+| `tests/test_kill_switch.py` | in-flight cancellation latency, trace evidence, file flag + ack resume, deferred items survive kill |
 | `tests/test_replay_and_audit.py` | identical replay, tamper detection, explain, `human_interventions=0`, dedupe, index chain |
 | `tests/test_reader_live.py` | streamed live Reader over a loopback HTTP server; strict schema, one repair, bounded transient retries and fail-closed behavior |
 | `tests/test_real_adapters.py` | IMAP (fake transport), CalDAV + Mailpit (real loopback HTTP), iCalendar `TZID`/`DURATION`/folded lines, gateway/fault-injection, provider selection |
-| `tests/test_approvals.py` | approval queue: approve books + sends via the gateway, reject sends nothing, approvals survive kill/resume |
-| `tests/test_server.py` | `/api/state` reads mail/calendar providers (not sandbox files); reject endpoint only decides pending approvals; `DASHBOARD_TOKEN` gates `/api/*` + `/events`, non-loopback binds lock down |
+| `tests/test_deferred_decisions.py` | high-risk requests defer, send a safe holding reply where policy allows, and never emit approval steps |
+| `tests/test_server.py` | provider-backed `/api/state`; token auth and non-loopback lockdown; removed approval routes; inject → defer → outbox/digest update |
 | `tests/test_prefilter.py` | sender rate limit: dropped mail does not extend its own block window |
 | `tests/test_caldav_recurrence.py` | `RRULE`/`EXDATE` expansion: COUNT, INTERVAL, UNTIL, BYDAY, monthly clamping, TZID series, free/busy window filtering |
 | `tests/test_adapter_regressions.py` | Mailpit `Message-ID` parity; a 409 from CalDAV clears the cached collection so it is re-probed |
@@ -215,8 +215,8 @@ environment, use `uv run python -m pytest`; it invokes pytest from the active pr
 
 8. Inject malformed JSON (`.json` missing `from`) → QUARANTINED/malformed run.
 9. Inject 600 KB `.eml` → malformed (512 KB cap).
-10. Request a past date, `25:00`, or a nonexistent DST time → CLARIFY/ESCALATE, never a past slot.
-11. Request 6 attendees / blocked domain / VIP sender → ESCALATE with rule IDs.
+10. Request a past date, `25:00`, or a nonexistent DST time → CLARIFY/DEFER, never a past slot.
+11. Request 6 attendees / blocked domain / VIP sender → DEFER, safe holding reply where allowed, and a digest item.
 12. Duplicate Message-ID twice → second is `DUPLICATE`.
 
 ### D. Providers (needs infrastructure)
@@ -224,12 +224,11 @@ environment, use `uv run python -m pytest`; it invokes pytest from the active pr
 13. `docker compose up -d`; send two mails; run `watch`; confirm replies appear in Mailpit.
 14. Seed a busy event exactly at the requested time (see §7) → PROPOSE with 3 alternatives and
     **no** new calendar event.
-15. Stop Radicale mid-run → retries then ESCALATE (no booking); stop Mailpit → `BLOCK PX`.
+15. Stop Radicale mid-run → retries then DEFER (no booking); stop Mailpit → `BLOCK PX`.
 
 ### E. Dashboard
 
-16. Open `/`, inject from the form, watch the stage stepper and feed, click KILL/RESUME, approve a
-    queued draft and confirm the outbox grows.
+16. Open `/`, simulate incoming mail, watch the stage stepper and feed, and click KILL/RESUME.
 17. With real providers selected, the Inbox tab comes from the provider and the header shows the
     active mail/calendar adapters; Outbox stays the agent's local `.eml` send mirror.
 
@@ -258,7 +257,8 @@ Radicale. Earlier runs fell back to the next working day; `PROJECT_STATUS.md` BU
   build step; edit `static/index.html` and reload.
 - **Database**: `sqlite3 sandbox/meetingpilot.db` then
   `SELECT run_id,outcome,decision,tool_calls FROM runs ORDER BY started_at DESC LIMIT 10;`
-  and `SELECT * FROM approvals WHERE status='pending';` (read-only inspection).
+  and `SELECT id,run_id,thread_id,status,created_at FROM deferred_items WHERE status='open';`
+  (read-only owner-attention inspection).
 - **Calendar (mock)**: `sqlite3 sandbox/calendar.db 'SELECT id,title,start_utc,end_utc,status,agent_tag FROM events;'`
 - **Real providers**: `docker compose logs -f`; Mailpit UI at `:8025`; Radicale logs show
   `Successful login: 'owner' (none)` and per-method status lines.
@@ -295,7 +295,7 @@ reseeds the mock world and cassettes.
 - `uv sync` on a clean machine (dependencies unchanged, lockfile present).
 - Real IMAP server connectivity (adapter tested with an in-memory `imaplib` fake).
 - Real external LLM provider calls.
-- Dashboard visual behaviour and in-browser approval clicks (the state API and approval endpoints
-  are covered by `tests/test_server.py`; the page itself was not driven in a browser).
+- Dashboard visual behaviour and deferred-item interaction (state API tests pass; the page itself
+  was not driven in a browser).
 - Long-running `watch` loops.
 - Any Windows/macOS path or SELinux-disabled host.

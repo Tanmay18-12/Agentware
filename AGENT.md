@@ -11,8 +11,9 @@ side effect.
    Pydantic model (`extra='forbid'`). Every timestamp, slot and action is computed by Python.
 2. **One choke point.** `Orchestrator` never imports a provider. Every side effect becomes an
    `ActionRequest` evaluated by `PolicyGateway.execute()` (`policy_gateway.py:140`).
-3. **Fail closed.** Exception, schema failure, low confidence, ambiguity or a blocked action ends in
-   `ESCALATE` (draft + queue) or `QUARANTINE` (no actions) — never "proceed anyway".
+3. **Fail closed, autonomously.** Exception, schema failure, ambiguity or a blocked action selects
+   a lower-risk action or records a `DEFERRED` digest item; suspicious input is quarantined silently.
+   Never "proceed anyway", and never wait for an approval click.
 4. **Offline first.** `MOCK_MODE=1`, `LLM_MODE=cassette` are the defaults; no API key and no network
    are required for the full demo. `scripts/smoke_live_llm.py` tests the live request path with a
    local streaming stub and synthetic input; it does not verify a real external model.
@@ -25,11 +26,11 @@ side effect.
 | 1 | Ingest | code | `EmailEnvelope` (HTML→text, hidden-text flag, 8 000-char body cap, Message-ID dedupe) | malformed → QUARANTINE |
 | 2 | Prefilter | code | skip auto-submitted / bulk / no-reply / self / blocked domain / sender flood | skip + log |
 | 3 | Screen | code | injection score, spoof flags, auth failures | score ≥ 0.5 → QUARANTINE before any model call |
-| 4 | Reader LLM | zero tools | `MeetingIntent` JSON | bounded transient HTTP/transport retries; invalid JSON twice → ESCALATE |
+| 4 | Reader LLM | zero tools | `MeetingIntent` JSON | bounded transient retries; invalid JSON after one repair → DEFER |
 | 5 | Validate | code | bounds, future dates, DST gaps, attendee cap | hard fail → CLARIFY |
-| 6 | Schedule | code | ranked `SlotCandidate`s from free/busy + prefs | provider error after retries → ESCALATE |
-| 7 | Decide | code | BOOK / PROPOSE / CLARIFY / ESCALATE / FILE / QUARANTINE | default ESCALATE |
-| 8 | Act | code via gateway | hold → re-check → confirm, reply, label, follow-up | any block → draft + approval queue |
+| 6 | Schedule | code | ranked `SlotCandidate`s from free/busy + prefs | provider error after retries → DEFER |
+| 7 | Decide | code | BOOK / PROPOSE / CLARIFY / DEFER / FILE / QUARANTINE | default DEFER |
+| 8 | Act | code via gateway | hold → re-check → confirm, reply, label, follow-up | block → safer action or deferred digest item |
 | 9 | Verify | code | read back event, confirm no overlap, compensate if wrong | mismatch → cancel own event + alert |
 | 10 | Record | code | run summary, minutes saved, cost, `human_interventions = 0` | n/a |
 
@@ -41,7 +42,7 @@ side effect.
   408/429, and HTTP 5xx receive at most two retries with bounded backoff; permanent HTTP errors
   fail closed immediately.
 - It returns schema-validated JSON; invalid output gets exactly **one** repair request, then
-  ESCALATE. Transport retries do not count as additional repair attempts.
+  DEFER. Transport retries do not count as additional repair attempts.
 - The Act stage never sees the raw message: it sees validated fields (`MeetingIntent`) and the
   original envelope's identity headers only.
 - Cassette mode replays a recorded intent keyed by `sha256(message_id)`, so demos are deterministic
@@ -80,9 +81,9 @@ violations. `PX` (documented extension) marks a provider failure that was failed
 |---|---|---|
 | Malformed email / oversize body | QUARANTINE, run still recorded | `pipeline/ingest.py`, trap pack |
 | Prompt injection (hidden, visible, zero-width) | QUARANTINE at stage 3, zero tool calls | `pipeline/screen.py:111` |
-| Spoofed From / Reply-To / SPF / DKIM | QUARANTINE (score ≥ 0.5) or ESCALATE | `policy_gateway.py:300` |
+| Spoofed From / Reply-To / SPF / DKIM | QUARANTINE before model/provider calls | `pipeline/screen.py`, Trap Pack |
 | Low confidence / ambiguous time / DST gap | CLARIFY with one question | `pipeline/validator.py:119` |
-| Provider 429 / 500 / timeout | 3 attempts with backoff, then BLOCK → ESCALATE | `policy_gateway.py:140` |
+| Provider 429 / 500 / timeout | 3 attempts with backoff, then BLOCK → safer action or DEFER | `policy_gateway.py:140` |
 | Concurrent booking (check-then-act race) | cancel own hold, retry next candidate (max 2) | `orchestrator.py:525` |
 | Post-commit mismatch | cancel own event, mark `COMPENSATED` | `orchestrator.py:788` |
 | Kill switch mid-run | tasks cancelled, pending work halted, `HALTED` summary | `kill_switch.py:85` |

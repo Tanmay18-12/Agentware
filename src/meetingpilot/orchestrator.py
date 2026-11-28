@@ -18,6 +18,7 @@ from .pipeline.composer import (
     OutputGuard,
     render_clarification,
     render_confirmation,
+    render_holding_reply,
     render_proposal,
 )
 from .pipeline.ingest import DuplicateMessage, Ingest, MalformedMessage
@@ -35,7 +36,7 @@ MINUTES_SAVED = {
     "BOOKED": 7.5,
     "PROPOSED": 4.0,
     "NEEDS_CLARIFICATION": 1.5,
-    "ESCALATED": 3.0,
+    "DEFERRED": 3.0,
     "FILED": 0.5,
     "QUARANTINED": 0.0,
     "SKIPPED": 0.0,
@@ -162,7 +163,7 @@ class Orchestrator:
             await task
         except asyncio.CancelledError:
             summary.outcome = "HALTED"
-            summary.decision = "ESCALATE"
+            summary.decision = "DEFER"
             summary.reasons.append("kill switch cancelled the run")
             self.bus.emit(
                 run_id,
@@ -178,7 +179,7 @@ class Orchestrator:
             )
         except KilledError as error:
             summary.outcome = "HALTED"
-            summary.decision = "ESCALATE"
+            summary.decision = "DEFER"
             summary.reasons.append(str(error))
             self.bus.emit(
                 run_id,
@@ -202,9 +203,31 @@ class Orchestrator:
                 },
             )
             summary.errors.append(f"{type(error).__name__}: {error}")
-            summary.outcome = "ESCALATED"
-            summary.decision = "ESCALATE"
-            summary.reasons.append(f"internal failure, failing closed ({type(error).__name__})")
+            summary.outcome = "DEFERRED"
+            reason = f"internal failure, failing closed ({type(error).__name__})"
+            summary.reasons.append(reason)
+            self._record_decision(
+                run_id, summary, Decision(kind="DEFER", reasons=[reason])
+            )
+            deferred_item_id = f"defer_{uuid.uuid4().hex[:10]}"
+            self.store.add_deferred_item(
+                deferred_item_id,
+                run_id,
+                envelope.thread_id,
+                {
+                    "message_id": envelope.message_id,
+                    "subject": envelope.subject,
+                    "reasons": [reason],
+                    "holding_reply_sent": False,
+                    "draft_created": False,
+                },
+            )
+            self.bus.emit(
+                run_id,
+                "record",
+                "deferred_item_added",
+                {"deferred_item_id": deferred_item_id, "reasons": [reason]},
+            )
             self.bus.emit(
                 run_id,
                 "record",
@@ -262,7 +285,7 @@ class Orchestrator:
                 "spoof": screening.spoof,
             },
         )
-        if screening.quarantine:
+        if screening.quarantine or screening.spoof:
             summary.outcome = "QUARANTINED"
             summary.decision = "QUARANTINE"
             summary.reasons.extend(screening.flags or ["injection score above threshold"])
@@ -278,13 +301,15 @@ class Orchestrator:
             reading = await self.reader.read(envelope)
         except (ReaderUnavailable, ProviderError) as error:
             summary.errors.append(f"reader: {error}")
-            summary.outcome = "ESCALATED"
-            summary.decision = "ESCALATE"
             summary.reasons.append("reader LLM unavailable; failing closed")
             self.bus.emit(run_id, "reader_llm", "reader_failed", {"error": str(error)})
-            await self._escalate(run_id, envelope, summary, MeetingIntent(
-                kind="other", confidence=0.0, title=envelope.subject[:120] or "Meeting"
-            ), [], ["reader unavailable"])
+            await self._defer(
+                run_id,
+                envelope,
+                summary,
+                ["reader unavailable"],
+                send_holding_reply=True,
+            )
             self._leave(run_id, 4, "reader_llm", "failed")
             return
         summary.cost_usd += reading.cost_usd
@@ -332,10 +357,10 @@ class Orchestrator:
         self.kill.check()
         busy = await self._read_busy(run_id, envelope)
         if busy is None:
-            summary.outcome = "ESCALATED"
-            summary.decision = "ESCALATE"
+            summary.outcome = "DEFERRED"
+            summary.decision = "DEFER"
             summary.reasons.append("calendar free/busy unavailable")
-            await self._escalate(run_id, envelope, summary, intent, [], ["calendar unavailable"])
+            await self._defer(run_id, envelope, summary, ["calendar unavailable"])
             self._leave(run_id, 6, "schedule", "failed")
             return
         resolution_issues: list[str] = []
@@ -395,9 +420,8 @@ class Orchestrator:
         elif decision.kind == "CLARIFY":
             summary.outcome = "NEEDS_CLARIFICATION"
             await self._clarify(run_id, envelope, intent, summary, None)
-        elif decision.kind == "ESCALATE":
-            await self._escalate(run_id, envelope, summary, intent, decision.slots, decision.reasons)
-            summary.outcome = "ESCALATED"
+        elif decision.kind == "DEFER":
+            await self._defer(run_id, envelope, summary, decision.reasons)
         elif decision.kind == "FILE":
             await self._act_file(run_id, envelope, summary)
         self._leave(run_id, 8, "act", summary.outcome.lower())
@@ -418,10 +442,8 @@ class Orchestrator:
         slots: list[SlotCandidate],
         screening: ScreenResult,
     ) -> Decision:
-        if screening.spoof and screening.injection_score < 0.5:
-            return Decision(
-                kind="ESCALATE", reasons=["header identity mismatch (From / Reply-To / auth)"]
-            )
+        if screening.spoof:
+            return Decision(kind="QUARANTINE", reasons=["header identity mismatch"])
 
         if intent.injection_suspected or screening.injection_score >= 0.5:
             return Decision(kind="QUARANTINE", reasons=["injection suspected"])
@@ -433,12 +455,12 @@ class Orchestrator:
 
         if intent.kind == "cancel":
             return Decision(
-                kind="ESCALATE",
-                reasons=["cancellation requested: the agent never deletes or edits events"],
+                kind="DEFER",
+                reasons=["cancellation requested: the agent cannot safely edit existing events"],
             )
 
         if intent.kind == "reschedule" and not (thread and thread["status"] == "booked"):
-            return Decision(kind="ESCALATE", reasons=["rescheduling requires human confirmation"])
+            return Decision(kind="DEFER", reasons=["reschedule target is not a known agent-owned event"])
 
         if intent.kind == "slot_selection":
             if thread and thread["status"] == "proposed":
@@ -452,7 +474,7 @@ class Orchestrator:
                         slots=[slot],
                     )
                 return Decision(kind="CLARIFY", reasons=["selected option not understood"])
-            return Decision(kind="ESCALATE", reasons=["slot selection without a pending proposal"])
+            return Decision(kind="CLARIFY", reasons=["slot selection without a pending proposal"])
 
         if thread and thread["status"] == "proposed" and intent.kind == "meeting_request":
             # A reply in a proposed thread that is not a selection: keep negotiating, never double-book.
@@ -465,7 +487,7 @@ class Orchestrator:
         risks = risk_flags(envelope, intent, self.prefs)
         blocking = [risk for risk in risks if risk in IMMEDIATE_ESCALATION_RISKS]
         if blocking:
-            return Decision(kind="ESCALATE", reasons=blocking, slots=slots[:1])
+            return Decision(kind="DEFER", reasons=blocking, slots=slots[:1])
 
         if not intent.windows or AMBIGUITY_REASONS & set(intent.ambiguity):
             return Decision(
@@ -474,10 +496,10 @@ class Orchestrator:
 
         soft = [risk for risk in risks if risk not in IMMEDIATE_ESCALATION_RISKS]
         if soft:
-            return Decision(kind="ESCALATE", reasons=soft, slots=slots[:1])
+            return Decision(kind="DEFER", reasons=soft, slots=slots[:1])
 
         if not slots:
-            return Decision(kind="ESCALATE", reasons=["no conflict-free slot inside the policy"])
+            return Decision(kind="DEFER", reasons=["no conflict-free slot inside the policy"])
 
         exact = self._exact_requested_start(intent)
         if exact is not None:
@@ -583,7 +605,9 @@ class Orchestrator:
                 await self._act(
                     run_id, "verify", "calendar.cancel_own_hold", {"event_id": event_id}, envelope
                 )
-                await self._gate_downgrade(run_id, envelope, intent, summary, confirm, [slot])
+                await self._gate_downgrade(
+                    run_id, envelope, summary, confirm, send_holding_reply=True
+                )
                 return
 
             meeting_url = f"{self.prefs.meeting_url_prefix.rstrip('/')}/{run_id}"
@@ -620,9 +644,8 @@ class Orchestrator:
             summary.outcome = "BOOKED"
             return
 
-        summary.outcome = "ESCALATED"
         summary.reasons.append("no hold could be confirmed after re-checks")
-        await self._escalate(run_id, envelope, summary, intent, candidates[:1], summary.reasons)
+        await self._defer(run_id, envelope, summary, summary.reasons)
 
     async def _act_propose(
         self,
@@ -674,70 +697,90 @@ class Orchestrator:
         summary.outcome = "FILED"
         summary.decision = "FILE"
 
-    async def _escalate(
+    async def _defer(
         self,
         run_id: str,
         envelope: EmailEnvelope,
         summary: RunSummary,
-        intent: MeetingIntent,
-        slots: list[SlotCandidate],
         reasons: list[str],
+        *,
+        send_holding_reply: bool = True,
     ) -> None:
-        subject, body = render_proposal(intent, slots, self.prefs) if slots else render_clarification(
-            intent, self.prefs
-        )
-        draft = await self._act(
-            run_id,
-            "act",
-            "mail.draft_reply",
-            {
-                "thread_id": envelope.thread_id,
-                "to": envelope.from_addr,
-                "subject": subject,
-                "body": body,
-            },
-            envelope,
-        )
-        approval_id = f"apr_{uuid.uuid4().hex[:10]}"
-        self.store.add_approval(
-            approval_id,
-            run_id,
-            "escalation",
-            {
-                "to": envelope.from_addr,
-                "thread_id": envelope.thread_id,
-                "subject": subject,
-                "body": body,
-                "slots": [slot.model_dump(mode="json") for slot in slots],
-                "reasons": reasons,
-                "draft": (draft.result or {}) if draft.allowed else None,
-            },
+        subject, body = render_holding_reply()
+        item_id = f"defer_{uuid.uuid4().hex[:10]}"
+        payload = {
+            "message_id": envelope.message_id,
+            "subject": envelope.subject,
+            "reasons": list(dict.fromkeys(reasons)),
+            "holding_reply_sent": False,
+            "draft_created": False,
+        }
+        self.store.add_deferred_item(item_id, run_id, envelope.thread_id, payload)
+        self.store.set_thread_state(
+            envelope.thread_id, run_id, "deferred", {"deferred_item_id": item_id, "reasons": payload["reasons"]}
         )
         self.bus.emit(
             run_id,
             "act",
-            "approval_queued",
-            {"approval_id": approval_id, "reasons": reasons, "to": envelope.from_addr},
+            "deferred_item_added",
+            {"deferred_item_id": item_id, "reasons": payload["reasons"]},
         )
-        summary.outcome = "ESCALATED"
-        summary.decision = "ESCALATE"
+
+        sent = None
+        if send_holding_reply:
+            sent = await self._act(
+                run_id,
+                "act",
+                "mail.send_reply",
+                {
+                    "thread_id": envelope.thread_id,
+                    "to": envelope.from_addr,
+                    "cc": [],
+                    "bcc": [],
+                    "subject": subject,
+                    "body": body,
+                    "in_reply_to": envelope.message_id,
+                    "references": envelope.message_id,
+                },
+                envelope,
+            )
+        if sent is None or not sent.allowed or not sent.executed:
+            draft = await self._act(
+                run_id,
+                "act",
+                "mail.draft_reply",
+                {
+                    "thread_id": envelope.thread_id,
+                    "to": envelope.from_addr,
+                    "subject": subject,
+                    "body": body,
+                },
+                envelope,
+            )
+            payload["draft_created"] = draft.allowed and draft.executed
+        payload["holding_reply_sent"] = bool(sent and sent.allowed and sent.executed)
+        self.store.update_deferred_item(item_id, payload)
+        summary.outcome = "DEFERRED"
+        summary.decision = "DEFER"
+        for reason in payload["reasons"]:
+            if reason not in summary.reasons:
+                summary.reasons.append(reason)
 
     async def _gate_downgrade(
         self,
         run_id: str,
         envelope: EmailEnvelope,
-        intent: MeetingIntent,
         summary: RunSummary,
         gate: GatewayResult,
-        slots: list[SlotCandidate],
+        *,
+        send_holding_reply: bool,
     ) -> None:
-        await self._escalate(
+        await self._defer(
             run_id,
             envelope,
             summary,
-            intent,
-            slots,
             [f"{gate.decision.verdict}: {gate.decision.explanation}"] + gate.decision.rule_ids,
+            send_holding_reply=send_holding_reply,
         )
 
     async def _send(
@@ -768,7 +811,9 @@ class Orchestrator:
         )
         if result.allowed:
             return result
-        await self._gate_downgrade(run_id, envelope, intent, summary, result, slots)
+        await self._gate_downgrade(
+            run_id, envelope, summary, result, send_holding_reply=False
+        )
         return None
 
     async def _label(self, run_id: str, envelope: EmailEnvelope, label: str) -> None:
@@ -833,100 +878,19 @@ class Orchestrator:
 
         if problems:
             summary.errors.extend(problems)
-            summary.outcome = "COMPENSATED"
             await self._act(
                 run_id, "verify", "calendar.cancel_own_hold", {"event_id": event_id}, envelope
             )
             self.bus.emit(run_id, "verify", "verification_failed", {"problems": problems})
-            self.store.set_thread_state(
-                envelope.thread_id, run_id, "needs_human", {"problems": problems}
+            await self._defer(
+                run_id,
+                envelope,
+                summary,
+                problems,
+                outcome="COMPENSATED",
             )
         else:
             self.bus.emit(run_id, "verify", "verified", {"event_id": event_id})
-
-    async def approve(self, approval_id: str) -> dict[str, Any]:
-        """Human approval path: re-validated by the gateway, never bypassed."""
-        approval = next(
-            (item for item in self.store.list_approvals("pending") if item["id"] == approval_id),
-            None,
-        )
-        if approval is None:
-            return {"ok": False, "reason": "approval not found or already decided"}
-        payload = approval["payload"]
-        run_id = approval["run_id"]
-        envelope = EmailEnvelope(
-            message_id=str(payload.get("message_id") or f"approval-{approval_id}"),
-            thread_id=str(payload["thread_id"]),
-            from_addr=str(payload["to"]),
-            received_at=datetime.now(timezone.utc),
-        )
-        booked: dict[str, Any] | None = None
-        for slot_data in payload.get("slots") or []:
-            slot = SlotCandidate.model_validate(slot_data)
-            hold = await self._act(
-                run_id,
-                "act",
-                "calendar.create_hold",
-                {
-                    "title": str(payload.get("subject") or "Meeting")[:120],
-                    "start_utc": slot.start_utc.isoformat(),
-                    "end_utc": slot.end_utc.isoformat(),
-                    "attendees": [envelope.from_addr],
-                    "agent_tag": AGENT_TAG,
-                },
-                envelope,
-            )
-            if not hold.allowed:
-                continue
-            event_id = (hold.result or {}).get("event_id")
-            confirm = await self._act(
-                run_id,
-                "act",
-                "calendar.confirm_event",
-                {
-                    "event_id": event_id,
-                    "start_utc": slot.start_utc.isoformat(),
-                    "end_utc": slot.end_utc.isoformat(),
-                    "attendees": [envelope.from_addr],
-                    "agent_tag": AGENT_TAG,
-                },
-                envelope,
-            )
-            if confirm.allowed:
-                booked = {"event_id": event_id, "start_utc": slot.start_utc.isoformat()}
-                break
-            await self._act(run_id, "verify", "calendar.cancel_own_hold", {"event_id": event_id}, envelope)
-
-        sent = await self._act(
-            run_id,
-            "act",
-            "mail.send_reply",
-            {
-                "thread_id": envelope.thread_id,
-                "to": envelope.from_addr,
-                "cc": [],
-                "bcc": [],
-                "subject": str(payload.get("subject") or "Re: meeting"),
-                "body": str(payload.get("body") or ""),
-                "in_reply_to": envelope.message_id,
-                "references": envelope.message_id,
-            },
-            envelope,
-        )
-        self.store.decide_approval(approval_id, "approved")
-        self.bus.emit(
-            run_id,
-            "act",
-            "approval_decided",
-            {
-                "approval_id": approval_id,
-                "decision": "approved",
-                "sent": sent.allowed,
-                "booking": booked,
-                "rule_ids": sent.decision.rule_ids,
-            },
-        )
-        return {"ok": True, "sent": sent.allowed, "booking": booked, "approval_id": approval_id}
 
     # ==================================================================
     # helpers

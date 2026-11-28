@@ -33,8 +33,8 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 ### What it can do right now
 
 - Run the full 7-email demo offline (`make demo`) with BOOK / PROPOSE / slot-selection BOOK /
-  QUARANTINE / ESCALATE / SKIP outcomes.
-- Book, propose, clarify, escalate, quarantine, file and skip, each with an audit trail.
+  QUARANTINE / DEFERRED / SKIP outcomes.
+- Book, propose, clarify, defer safely, quarantine, file and skip, each with an audit trail.
 - Screen prompt injection before any model or tool call; quarantine at score ≥ 0.5.
 - Enforce P1–P10 at one gateway, with 429/500/timeout retries and fail-closed `BLOCK (PX)`.
 - Kill a run mid-flight and require `resume --ack`.
@@ -46,7 +46,7 @@ Intended user: a single calendar owner (demo persona `owner@example.com`, timezo
 ### What is still incomplete
 
 - Gmail / Google Calendar **OAuth** adapters (plan COULD tier) — use IMAP/CalDAV instead.
-- Rescheduling or cancelling events the agent did not create (deliberate: always escalated).
+- Rescheduling or cancelling events the agent did not create (deliberate: always deferred).
 - Attachment parsing (only "ignore non-`.ics`" exists), multi-user/shared calendars, i18n.
 - CalDAV recurrence is expanded for free/busy (DAILY/WEEKLY/MONTHLY/YEARLY with `INTERVAL`, `COUNT`,
   `UNTIL`, `BYDAY` and `EXDATE`); `BYSETPOS`/`BYMONTHDAY` and per-observance `VTIMEZONE` selection are
@@ -67,7 +67,7 @@ committed). No JavaScript build step; the dashboard is one HTML file with vanill
 | Starlette 1.10.0 | Transitive of FastAPI | via FastAPI | — |
 | httpx 0.28.1 | Live LLM HTTP; Mailpit REST; CalDAV | `reader_llm.py`, `mailpit_mail.py`, `caldav_calendar.py` | One async client for all HTTP; easy to point at loopback |
 | PyYAML 6.0.4 | `config/prefs.yaml` | `config.py` | Human-editable preferences |
-| SQLite (`sqlite3` stdlib) | Runs, events, budgets, approvals, idempotency, thread state, mock calendar | `event_bus.py`, `adapters/mock_calendar.py` | Zero-server persistence, transactional |
+| SQLite (`sqlite3` stdlib) | Runs, events, budgets, deferred items, idempotency, thread state, mock calendar | `event_bus.py`, `adapters/mock_calendar.py` | Zero-server persistence, transactional |
 | `imaplib` / `smtplib` (stdlib) | Real mail | `adapters/imap_mail.py`, `smtp_mail.py` | No extra dependency, protocol-level control |
 | `email` (stdlib) | RFC 822 parsing/building | ingest, mail adapters | Standard, robust |
 | `zoneinfo` (stdlib) | DST-correct time math | scheduler/validator | tz database without pytz |
@@ -110,7 +110,7 @@ No project import is missing from `pyproject.toml`. No version conflict was repo
 │   ├── event_bus.py          # StateStore (SQLite) + EventBus (hash-chained JSONL + fan-out)
 │   ├── kill_switch.py        # asyncio.Event + .kill file + cancellation watcher
 │   ├── policy_gateway.py     # P1–P10/PX, tool registry, guards, retries, dry-run
-│   ├── orchestrator.py       # 10-stage run, decisions, actions, verify, approvals
+│   ├── orchestrator.py       # 10-stage run, decisions, actions, verify, deferred owner items
 │   ├── cli.py                # argparse commands, provider selection, watch loops
 │   ├── server.py             # FastAPI app + SSE + dashboard state
 │   ├── demo_world.py         # deterministic seed: calendar, 7 emails, cassettes
@@ -157,7 +157,7 @@ flowchart LR
   O[Orchestrator<br/>10 stages] -->|ActionRequest| G[PolicyGateway<br/>P1–P10, PX]
   G -->|ALLOW| M[Mail adapter]
   G -->|ALLOW| K[Calendar adapter]
-  G -->|GATE/BLOCK| Q[Approval queue / ESCALATE]
+  G -->|GATE/BLOCK| Q[Lower-risk action or DEFERRED owner item]
   O -->|every event| E[EventBus]
   E --> J[(traces/*.jsonl<br/>hash chain)]
   E --> S[(sandbox/meetingpilot.db)]
@@ -171,8 +171,9 @@ flowchart LR
    `MeetingIntent` and gets no tools.
 2. **One choke point.** `orchestrator.py` imports no provider; every effect is an `ActionRequest`
    through `PolicyGateway.execute()` (`policy_gateway.py:140`).
-3. **Fail closed.** Any exception, schema failure, ambiguity, low confidence or blocked action ends
-   in `ESCALATE`/`QUARANTINE`, never "proceed anyway".
+3. **Fail closed, autonomously.** Any exception, schema failure, ambiguity, low confidence or
+   blocked action selects a lower-risk action or a `DEFERRED` digest item; suspicious mail is
+   quarantined without reply.
 4. **Offline first.** Mock providers and cassette/stub LLM are defaults.
 5. **Kill switch everywhere.** Checked before LLM call, every tool call and between retries.
 
@@ -192,7 +193,7 @@ Entry points:
 
 1. Generates `run_id`, inserts the run row, emits `run_start`.
 2. Runs `_run_stages` as an asyncio task and `KillSwitch.watch(task)` alongside it.
-3. On `CancelledError`/`KilledError` marks `HALTED`; on any other exception marks `ESCALATED`
+3. On `CancelledError`/`KilledError` marks `HALTED`; on any other exception marks `DEFERRED`
    (fail closed) and emits `run_error`.
 4. `_finalize()` writes the trace context, summary, counters and audit events.
 
@@ -202,12 +203,12 @@ Stages (`orchestrator.py:210-380`):
 |---|---|---|---|
 | 1 | ingest | `pipeline/ingest.py` | bytes ≤512 KB, HTML→text, hidden text/zero-width detection, 8000-char body cap, Message-ID dedupe via SQLite |
 | 2 | prefilter | `pipeline/prefilter.py` | skip auto-submitted / list / bulk / no-reply / self / blocked domain / sender >3 per hour |
-| 3 | screen | `pipeline/screen.py` | weighted injection score, Reply-To/Return-Path mismatch, SPF/DKIM/DMARC failures, money/legal flags; score ≥0.5 ⇒ QUARANTINE before model/tool |
-| 4 | reader | `pipeline/reader_llm.py` | streamed live OpenAI-compatible call or cassette or rule-based stub; bounded transient retries; one JSON/schema repair attempt; failure ⇒ ESCALATE |
+| 3 | screen | `pipeline/screen.py` | weighted injection score, Reply-To/Return-Path mismatch, SPF/DKIM/DMARC failures, money/legal flags; spoof or score ≥0.5 ⇒ QUARANTINE before model/tool |
+| 4 | reader | `pipeline/reader_llm.py` | streamed live OpenAI-compatible call or cassette or rule-based stub; bounded transient retries; one JSON/schema repair attempt; failure ⇒ DEFER |
 | 5 | validate | `pipeline/validator.py` | duration 10–180, attendee cap (soft), past/horizon, DST gap/ambiguity, ambiguity list; hard fail ⇒ CLARIFY |
 | 6 | schedule | `pipeline/scheduler.py` | parse phrases, build work/buffer/lunch/deep-work intervals, 15-min grid, score, max 3; exact window fully booked ⇒ fallback to next 5 working days |
-| 7 | decide | `orchestrator.py:382` | spoof/QUARANTINE → FILE/CANCEL/reschedule/slot-selection → hard risks → ambiguity CLARIFY → soft risks → exact-slot BOOK/PROPOSE → BOOK |
-| 8 | act | `orchestrator.py:476+` | hold → fresh free/busy re-check → confirm → compose → guarded send → follow-up → label; any gate ⇒ draft + approval |
+| 7 | decide | `orchestrator.py` | spoof/QUARANTINE → FILE/CANCEL/reschedule/slot-selection → hard risks → ambiguity CLARIFY → soft risks → exact-slot BOOK/PROPOSE → BOOK; uncovered risk ⇒ DEFER |
+| 8 | act | `orchestrator.py` | hold → fresh free/busy re-check → confirm → compose → guarded send → follow-up → label; a hard block chooses a safer action or records a deferred item |
 | 9 | verify | `orchestrator.py:768` | re-read event, check status/start/agent tag, re-check overlap, cancel-own + `COMPENSATED` on mismatch |
 | 10 | record | `orchestrator.py:943` | `run_summary`, minutes saved, tool calls, cost, `human_interventions=0`, index chain |
 
@@ -235,9 +236,9 @@ SMTP confirmation into Mailpit → follow-up JSONL → label (local) → verify 
 - **Memory/state**: no vector DB/RAG. Conversation state is SQLite `thread_state` (proposed slots,
   booked event, clarifying question); run state is `runs`/`events`; budget counters and idempotency
   keys are SQLite. This is deliberate: deterministic, replayable.
-- **Human-in-the-loop**: `GATE` decisions and escalations write an approval row
-  (`event_bus.StateStore.add_approval`) with the draft; the dashboard can approve/reject;
-  `Orchestrator.approve()` re-runs P4/P5 through the gateway (no bypass).
+- **Owner attention**: `GATE`/`BLOCK` outcomes are returned to deterministic code, which attempts
+  only a lower-risk alternative. Unresolved work is stored in `deferred_items` for the owner digest;
+  no approval click or approval route is part of the run path.
 - **Error handling**: 429/5xx/timeout retried 3× with 50/100 ms backoff, then `BLOCK (PX)`;
   all other exceptions fail closed immediately. Kill switch cancels in-flight work.
 
@@ -249,23 +250,21 @@ Dashboard endpoints (`server.py`): loopback by default; `DASHBOARD_TOKEN` guards
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/` | static dashboard |
-| GET | `/api/state` | runs, totals, approvals, provider-backed inbox/drafts, outbox mirror, calendar, mode (incl. active providers) |
+| GET | `/api/state` | runs, totals, deferred items, provider-backed inbox/drafts, outbox mirror, calendar, mode (incl. active providers) |
 | GET | `/events` | SSE stream (live events + 10 s pings) |
 | POST | `/api/kill` | trip kill switch |
 | POST | `/api/resume` | clear HALTED (ack implied by endpoint) |
-| POST | `/api/approve/{id}` | approve queued action |
-| POST | `/api/reject/{id}` | reject queued action |
 | POST | `/api/inject` | process a sample name or inline email JSON |
 
 SQLite `sandbox/meetingpilot.db` tables: `events`, `runs`, `idempotency`, `seen_messages`,
-`watch_cursors`, `window_counters`, `totals`, `approvals`, `thread_state` (`event_bus.py`).
+`watch_cursors`, `window_counters`, `totals`, `deferred_items`, `thread_state` (`event_bus.py`).
 Mock calendar `sandbox/calendar.db`: `events` (id, title, start/end UTC, attendees, status, agent_tag,
 created_at). Audit: `traces/<run_id>.jsonl` + `<run_id>.context.json` + `traces/index.jsonl`.
 
 ## 8. Architectural decisions
 
 **Documented** (plan/README/AGENT/SAFETY): mock-first offline; single gateway; strict schemas; kill
-switch; hash-chained audit; no destructive tools; escalate cancellations/reschedules of foreign
+switch; hash-chained audit; no destructive tools; defer cancellations/reschedules of foreign
 events; 15-minute grid; cassette replay.
 
 **Inferred from code** (rationale not written down at the time):
@@ -295,4 +294,4 @@ See `PROJECT_STATUS.md` for severity and reproduction. Headlines:
 - No auth/TLS on the dashboard; single owner, single process, SQLite, in-process kill switch.
 - Live LLM and real IMAP are tested against stubs/fakes, not against real external services
   (CalDAV and Mailpit were verified against real containers).
-- Reschedule/cancel of existing events is always escalated by design.
+- Reschedule/cancel of existing events is always deferred by design.

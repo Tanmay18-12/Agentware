@@ -41,6 +41,35 @@
 
 ## Ongoing log
 
+### 2026-11-28 — Unexpected stage error referenced an undefined outcome
+
+- **Observed during review:** the fail-closed handler assigned `summary.outcome` from an undefined
+  local variable when a stage raised an unexpected exception. That path would itself raise instead
+  of returning a deferred result.
+- **Impact:** unexpected internal failures could escape the intended fail-closed outcome and would
+  not create an owner-attention item.
+- **Root cause:** stale assignment remained in the broad stage-error handler during the decision
+  ladder change.
+- **Resolution:** the handler now records `DEFERRED` and persists an owner-attention item without
+  sending a reply or creating a draft after an unexpected internal failure.
+- **Verification:** a regression test injects an unexpected Reader error and confirms the returned
+  deferred result and durable item; focused Phase 2 tests pass.
+- **Remaining risk:** failure of the local state store itself can still prevent persisting the item.
+
+### 2026-11-28 — Spoofed Reply-To reached free/busy before quarantine
+
+- **Observed:** two Trap Pack cases with a From/Reply-To domain mismatch had a spoof flag but a
+  score below the screen threshold. The decision stage later quarantined them, after the pipeline
+  had already made a `calendar.freebusy` call.
+- **Impact:** no booking or outbound reply occurred, but suspicious mail reached a provider read
+  before quarantine, violating the intended pre-tool boundary.
+- **Root cause:** orchestration checked `screening.quarantine` before the Reader, but only checked
+  `screening.spoof` during the later decision stage.
+- **Resolution:** the screen stage now quarantines spoof flags before Reader or provider calls; added
+  regression coverage through both affected Trap Pack cases.
+- **Verification:** the focused Trap Pack and Phase 2 decision tests pass after the change.
+- **Remaining risk:** sender-authentication metadata quality depends on the configured mail provider.
+
 Add later issues using this template:
 
 ```text

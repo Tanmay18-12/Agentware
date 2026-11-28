@@ -67,7 +67,7 @@ class SlotCandidate(Strict):
 
 
 class Decision(Strict):
-    kind: Literal["BOOK", "PROPOSE", "CLARIFY", "ESCALATE", "FILE", "QUARANTINE"]
+    kind: Literal["BOOK", "PROPOSE", "CLARIFY", "DEFER", "FILE", "QUARANTINE"]
     reasons: list[str] = Field(default_factory=list, max_length=10)
     slots: list[SlotCandidate] = Field(default_factory=list, max_length=5)
 

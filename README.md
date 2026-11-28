@@ -38,7 +38,7 @@ CLI inject   ──► 5 Validate  6 Scheduler  7 Decide  8 Act  9 Verify  10 Re
                        POLICY GATEWAY (single choke point, P1–P10)
                           │                    │
                           ▼                    ▼
-                 provider adapters      approval queue (human, optional)
+                 provider adapters      owner digest (deferred items)
 
 every step ──► EVENT BUS ──┬─► hash-chained JSONL audit (traces/)
                            ├─► SQLite state, budgets, idempotency
@@ -52,8 +52,8 @@ use the hash-chained JSONL event traces.
   return schema-valid JSON. Dates, slots and side effects are computed in Python.
 - **One choke point.** `Orchestrator` never imports a provider. Every side effect is an
   `ActionRequest` evaluated by `PolicyGateway.execute()`.
-- **Fail closed.** Exception, low confidence, schema failure or a blocked action ⇒ `ESCALATE`
-  (draft + queue) or `QUARANTINE`, never "proceed anyway".
+- **Fail closed, autonomously.** Uncertain or blocked work uses a lower-risk action or is recorded
+  as `DEFERRED`; suspicious messages are quarantined. No approval clicks occur during a run.
 - **Kill switch everywhere.** Checked before every LLM call, every tool call, and between retries.
 - **Resumable IMAP polling.** `watch` checkpoints UID and UIDVALIDITY in the local state database,
   processes bounded pages, and advances only after each message has been handled or explicitly
@@ -143,7 +143,7 @@ curl -u owner:owner -X PUT http://127.0.0.1:5232/owner/meetingpilot/busy.ics \
   labels are local files too. IMAP labels are folder **copies**, never moves or deletes.
 - Only non-`.ics` attachments are ignored, not parsed.
 - One calendar, one owner. No multi-user, no delegation, no shared mailboxes.
-- Multi-party external invites are escalated, not auto-confirmed.
+- Multi-party external invites are deferred, not auto-confirmed.
 - `LLM_MODE=live` sends sanitized email text to a third-party model; keep `cassette` for demos.
 
 ## License
