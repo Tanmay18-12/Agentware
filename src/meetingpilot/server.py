@@ -43,6 +43,7 @@ async def _state(services: Services) -> dict[str, Any]:
             "human_interventions": sum(int(run.get("human_interventions") or 0) for run in runs),
         },
         "approvals": store.list_approvals(),
+        "decisions": _decision_trail(store, runs),
         "inbox": await _mail_rows_for(services, "inbox"),
         "samples": _listing(settings.sandbox_dir / "inbox_samples"),
         "outbox": _outbox(settings.outbox_dir),
@@ -115,6 +116,92 @@ async def _calendar(services: Services) -> list[dict[str, Any]]:
         for event in events
     ]
 
+
+# Events that explain *why* a run ended where it did; everything else is mechanical.
+TRAIL_EVENTS = frozenset(
+    {
+        "decision",
+        "policy_decision",
+        "policy_violation",
+        "kill",
+        "reader_failed",
+        "ambiguous_time",
+        "verification_failed",
+        "approval_queued",
+        "skipped",
+    }
+)
+
+TRAIL_LABELS = {
+    "policy_decision": "policy",
+    "policy_violation": "violation",
+    "kill": "kill switch",
+    "reader_failed": "reader",
+    "ambiguous_time": "ambiguous",
+    "verification_failed": "verify",
+    "approval_queued": "approval",
+    "skipped": "prefilter",
+}
+
+
+def _trail_entry(event: dict[str, Any]) -> dict[str, Any]:
+    """One decision-relevant event, flattened for the dashboard."""
+    payload = event.get("payload") or {}
+    kind = str(event.get("type") or "")
+    if kind == "decision":
+        label = str(payload.get("kind") or "DECIDE")
+        detail = "; ".join(str(reason) for reason in payload.get("reasons") or [])
+    elif kind == "policy_decision":
+        label = str(payload.get("verdict") or "VERDICT")
+        detail = " ".join(
+            part
+            for part in (
+                str(payload.get("tool") or ""),
+                " ".join(str(rule) for rule in payload.get("rule_ids") or []),
+                str(payload.get("explanation") or ""),
+            )
+            if part
+        )
+    else:
+        label = TRAIL_LABELS.get(kind, kind)
+        detail = " ".join(
+            str(item)
+            for item in payload.get("reasons") or payload.get("issues") or []
+        )
+        detail = str(
+            payload.get("detail")
+            or payload.get("reason")
+            or payload.get("error")
+            or payload.get("explanation")
+            or detail
+            or ""
+        )
+    return {"type": kind, "label": label, "detail": detail, "ts": event.get("ts")}
+
+
+def _decision_trail(store: Any, runs: list[dict[str, Any]], limit: int = 12) -> list[dict[str, Any]]:
+    """Recent runs with the decision events that ended them, newest first."""
+    trail = []
+    for run in runs[:limit]:
+        entries = [
+            _trail_entry(event)
+            for event in store.events(str(run.get("run_id") or ""))
+            if str(event.get("type") or "") in TRAIL_EVENTS
+        ]
+        trail.append(
+            {
+                "run_id": run.get("run_id"),
+                "message_id": run.get("message_id"),
+                "outcome": run.get("outcome") or "",
+                "decision": run.get("decision") or "",
+                "started_at": run.get("started_at") or "",
+                "ended_at": run.get("ended_at") or "",
+                "cost_usd": round(float(run.get("cost_usd") or 0.0), 4),
+                "tool_calls": int(run.get("tool_calls") or 0),
+                "entries": entries,
+            }
+        )
+    return trail
 
 def create_app(services: Services | None = None, settings: Settings | None = None) -> FastAPI:
     services = services or build_services(settings)

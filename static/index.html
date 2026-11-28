@@ -48,6 +48,16 @@
   .tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
   .tabs button{padding:5px 10px;font-size:12px}
   .tabs button.active{border-color:var(--accent);color:var(--accent)}
+  .trail{max-height:360px;overflow:auto}
+  .trail .run{border-bottom:1px solid #1a2434;padding:7px 0}
+  .trail summary{cursor:pointer;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+  .trail .when{color:#5d7290;font-size:11px;min-width:60px}
+  .trail .verdict{font-weight:700;letter-spacing:.5px;font-size:12px}
+  .trail ul{margin:6px 0 0;padding:0 0 0 68px;list-style:none;font-size:12px}
+  .trail li{padding:2px 0;display:flex;gap:6px;flex-wrap:wrap}
+  .BOOKED,.ALLOW{color:var(--ok)}
+  .PROPOSED,.PROPOSE,.ESCALATED,.ESCALATE,.NEEDS_CLARIFICATION,.GATE{color:var(--warn)}
+  .HALTED,.REJECTED,.BLOCK,.LIMIT,.QUARANTINED,.QUARANTINE,.FAILED{color:var(--bad)}
   table{width:100%;border-collapse:collapse;font-size:12px}
   td,th{text-align:left;padding:5px 6px;border-bottom:1px solid #1a2434;vertical-align:top}
   th{color:var(--muted);font-weight:500}
@@ -85,6 +95,12 @@
   <section class="card">
     <h2>Approval queue <span id="queue-count" class="sub"></span></h2>
     <div id="approvals"><p class="sub">Nothing waiting.</p></div>
+  </section>
+
+  <section class="card" style="grid-column:1/-1">
+    <h2>Decision trail <span id="trail-count" class="sub"></span></h2>
+    <p class="sub" style="margin:0 0 8px">Why each run stopped where it did: the model decision, every policy verdict, and kill-switch events, newest first.</p>
+    <div class="trail" id="trail"><p class="sub">No runs yet.</p></div>
   </section>
 
   <section class="card" style="grid-column:1/-1">
@@ -139,6 +155,7 @@ function paintHeader(s){
   }
   state.world = s;
   if (s.approvals) paintApprovals(s.approvals);
+  if (s.decisions) paintTrail(s.decisions);
   paintWorld();
 }
 
@@ -162,6 +179,32 @@ function paintApprovals(list){
   }
   box.querySelectorAll("[data-approve]").forEach(b => b.onclick = () => act(`/api/approve/${b.dataset.approve}`));
   box.querySelectorAll("[data-reject]").forEach(b => b.onclick = () => act(`/api/reject/${b.dataset.reject}`));
+}
+
+const TRAIL_CLASS = {APPROVED: "ALLOW", REJECTED: "REJECTED", HALTED: "HALTED", ESCALATED: "ESCALATED"};
+
+function paintTrail(list){
+  const box = $("trail");
+  $("trail-count").textContent = list && list.length ? `(${list.length} recent)` : "";
+  if(!list || !list.length){ box.innerHTML = '<p class="sub">No runs yet.</p>'; return; }
+  box.innerHTML = "";
+  for(const run of list){
+    const entries = run.entries || [];
+    const verdict = String(run.outcome || "RUN");
+    const el = document.createElement("details");
+    el.className = "run";
+    el.innerHTML = `<summary>
+        <span class="when">${escapeHtml((run.ended_at || run.started_at || "").slice(11, 19))}</span>
+        <span class="verdict ${escapeHtml(verdict)}">${escapeHtml(verdict)}</span>
+        <span class="tag">${escapeHtml(run.decision || "no decision")}</span>
+        <span class="sub mono">${escapeHtml(run.message_id || run.run_id || "")}</span>
+        <span class="sub">${entries.length} decision events · ${run.tool_calls || 0} tool calls · $${(run.cost_usd || 0).toFixed(4)}</span>
+      </summary>
+      <ul>${entries.map(e => `<li><span class="tag ${escapeHtml(e.label)}">${escapeHtml(e.label)}</span>
+        <span class="sub">${escapeHtml(e.detail || "")}</span></li>`).join("")
+        || '<li class="sub">no decision events recorded</li>'}</ul>`;
+    box.appendChild(el);
+  }
 }
 
 function paintStepper(statusByName){
